@@ -28,12 +28,16 @@ from ana.ui.results import FileResultsWindow
 from ana.voice.listener import VoiceListener
 from ana.voice.wake_listener import WakeWordListener
 
+_APP: QApplication | None = None
+
 
 def _ensure_qapp() -> QApplication:
+    global _APP
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance()
     if app is None:
-        app = QApplication([])
+        _APP = QApplication([])
+        app = _APP
     return app
 
 
@@ -87,6 +91,7 @@ class VoiceAndAudioQtTests(unittest.TestCase):
 
         first_entered = threading.Event()
         release_first = threading.Event()
+        second_entered = threading.Event()
         seen_calls: list[str] = []
 
         def fake_record(cancelled=None):
@@ -96,6 +101,7 @@ class VoiceAndAudioQtTests(unittest.TestCase):
                 seen_calls.append(f"first_cancelled={cancelled()}")
                 return
             seen_calls.append(f"second_cancelled={cancelled()}")
+            second_entered.set()
 
         listener._engine.recorder.record = fake_record
         listener.start_capture()
@@ -103,10 +109,11 @@ class VoiceAndAudioQtTests(unittest.TestCase):
 
         listener.start_capture()
         release_first.set()
+        self.assertTrue(second_entered.wait(timeout=2.0))
         listener.shutdown(timeout_ms=2000)
 
         self.assertIn("first_cancelled=True", seen_calls)
-        self.assertIn("second_cancelled=True", seen_calls)
+        self.assertIn("second_cancelled=False", seen_calls)
 
     def test_wake_listener_wait_until_paused_and_no_mic_guard(self) -> None:
         _ensure_qapp()
