@@ -1,0 +1,159 @@
+{
+  "assistant_name": "Ana",
+  "autostart_delay_seconds": 10,
+  "sprite_size": 240,
+  "always_on_top": true,
+  "start_position": null,
+  "timeouts": {
+    "waking_ms": 1400,
+    "listening_ms": 10000,
+    "chat_listening_ms": 25000,
+    "done_ms": 1800,
+    "work_ms": 600
+  },
+  "ui": {
+    "bubble_ms": 6500,
+    "input_width": 320,
+    "dialogue_width": 340,
+    "dialogue_max_height": 260
+  },
+  "hologram": {
+    "fps": 45,
+    "scanlines": true,
+    "glitch_effects": true,
+    "idle_opacity": 0.62,
+    "active_opacity": 0.96
+  },
+  "audio": {
+    "input_device": null,
+    "max_gain": 10,
+    "target_peak": 0.3,
+    "vad_aggressiveness": 1,
+    "vad_floor": 0.004,
+    "silence_end_seconds": 1.5,
+    "pre_roll_seconds": 0.4,
+    "gate_ratio": 3
+  },
+  "voice": {
+    "enabled": true,
+    "model": "vosk-model-small-en-us-0.15",
+    "language": "en-us",
+    "sample_rate": 16000,
+    "input_device": null,
+    "silence_ms": 1200,
+    "max_record_s": 14,
+    "speech_start_timeout_s": 7,
+    "vad_threshold": 0.02,
+    "hotkey": "f9",
+    "_available_input_devices": [
+      "0: Microsoft Sound Mapper - Input (MME)",
+      "1: Microphone (High Definition Aud (MME)",
+      "5: Primary Sound Capture Driver (Windows DirectSound)",
+      "6: Microphone (High Definition Audio Device) (Windows DirectSound)",
+      "12: Microphone (High Definition Audio Device) (Windows WASAPI)",
+      "15: Microphone (HD Audio Microphone) (Windows WDM-KS)"
+    ],
+    "_input_device_help": "null uses the Windows default. Set an index number or part of a device name from _available_input_devices.",
+    "_model_help": "vosk-model-small-en-us-0.15 is ~40MB. For better accuracy use vosk-model-en-us-0.22 (~1.8GB). Downloaded automatically on first run to %USERPROFILE%\\.cache\\vosk."
+  },
+  "wake_word": {
+    "enabled": true,
+    "engine": "vosk",
+    "model": "",
+    "variants": [
+      "ana",
+      "hey ana",
+      "anna",
+      "hey anna",
+      "hannah",
+      "on a",
+      "ana please"
+    ],
+    "sensitivity": 0.5,
+    "cooldown_s": 2,
+    "_variants_help": "Accepted wake-word matches for Ana. A leading hey/ok/yo is ignored, so 'ana' also matches 'hey ana'.",
+    "_sensitivity_help": "0.0 to 1.0. Higher wakes her more easily but risks false triggers; lower demands a clearer match.",
+    "_engine_help": "vosk is the only engine built in. The detector interface in ana/voice/wakeword.py is ready for porcupine."
+  },
+  "stt": {
+    "provider": "groq",
+    "model": "whisper-large-v3",
+    "temperature": 0,
+    "silence_peak": 0.003,
+    "daily_warn_at": 1800,
+    "log_transcripts": true,
+    "prompt_phrases": [
+      "Ana, I feel lonely tonight",
+      "Organize my Downloads",
+      "Valorant kholo",
+      "Spotify chalao",
+      "Chrome open karo"
+    ]
+  },
+  "tts": {
+    "enabled": true,
+    "provider": "gemini",
+    "model": "gemini-2.5-flash-preview-tts",
+    "voice_name": "Aoede",
+    "edge_voice": "en-US-JennyNeural",
+    "timeout_s": 12
+  },
+  "sounds": {
+    "enabled": true,
+    "volume": 0.75,
+    "wake_file": "assets/sounds/holo_chime.wav",
+    "lonely_file": "assets/sounds/lonely_cue.wav",
+    "task_file": "assets/sounds/holo_chime.wav"
+  },
+  "llm": {
+    "enabled": true,
+    "model": "gemini-2.5-flash",
+    "timeout_s": 8,
+    "cache_size": 128
+  },
+  "conversation": {
+    "enabled": true,
+    "history_turns": 20,
+    "memory_file": "logs/ana_memory.json",
+    "temperature": 0.65,
+    "stay_listening_after_chat": true
+  },
+  "organize": {
+    "require_confirmation": true,
+    "skip_shortcuts": true,
+    "history_file": "logs/organize_history.json"
+  },
+  "search": {
+    "engine_url": "https://www.google.com/search?q={query}",
+    "max_results": 8,
+    "fuzzy_threshold": 70,
+    "max_depth": 4
+  },
+  "search_dirs": [
+    "%USERPROFILE%\\Desktop",
+    "%USERPROFILE%\\Documents",
+    "%USERPROFILE%\\Downloads",
+    "%USERPROFILE%\\Pictures",
+    "%USERPROFILE%\\Videos"
+  ],
+  "app_paths": {
+    "chrome": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "notepad": "notepad.exe",
+    "calculator": "calc.exe",
+    "paint": "mspaint.exe",
+    "explorer": "explorer.exe",
+    "steam": "C:\\Program Files (x86)\\Steam\\steam.exe",
+    "spotify": "%APPDATA%\\Spotify\\Spotify.exe",
+    "discord": [
+      "%LOCALAPPDATA%\\Discord\\Update.exe",
+      "--processStart",
+      "Discord.exe"
+    ],
+    "valorant": [
+      "C:\\Riot Games\\Riot Client\\RiotClientServices.exe",
+      "--launch-product=valorant",
+      "--launch-patchline=live"
+    ]
+  },
+  "log_file": "logs/ana.log"
+}
