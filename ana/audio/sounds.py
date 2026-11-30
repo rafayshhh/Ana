@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QUrl, pyqtSignal
-from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PyQt6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
 from ana.core.config import Config
 
@@ -150,6 +150,9 @@ class SoundPlayer(QObject):
             return False
         if not clip.available:
             return False
+        default_out = QMediaDevices.defaultAudioOutput()
+        if not default_out.isNull():
+            clip.output.setDevice(default_out)
         clip.player.setPosition(0)
         clip.player.play()
         log.info("Playing %s cue", label)

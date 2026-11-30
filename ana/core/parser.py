@@ -141,7 +141,9 @@ def parse(text: str) -> ParsedCommand | None:
                     return ParsedCommand("organize_files", "downloads", cleaned)
                 if action == "undo_organize":
                     return ParsedCommand("undo_organize", "", cleaned)
-                return ParsedCommand(action, "", cleaned)
+                if action == "train_situations":
+                    return ParsedCommand("train_situations", "", cleaned)
+                continue
             if lowered.startswith(prefix + " "):
                 argument = cleaned[len(prefix) :].strip()
                 if action == "organize_files" and argument.startswith("my "):

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from rapidfuzz import process
 
+from ana.actions import browser_open
 from ana.actions.base import ActionContext, ActionResult
 from ana.core.config import expand
 
@@ -67,6 +68,9 @@ def run(argument: str, ctx: ActionContext) -> ActionResult:
                 return ActionResult.success(f"Opening {shortcut.stem}")
             except OSError as exc:
                 return ActionResult.failure(f"Could not launch {name.title()}: {exc}")
+
+        if name in browser_open._SHORTCUTS or name.startswith(("http://", "https://")) or ("." in name and " " not in name):
+            return browser_open.run(argument, ctx)
 
         return ActionResult.failure(f'Could not find "{name}" in app_paths, PATH, or Start Menu.')
 

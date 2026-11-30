@@ -96,7 +96,7 @@ class CommandRunner(QObject):
                 ActionResult.failure(response.reply or DID_NOT_GET_THAT),
             )
 
-        requires_arg = response.action not in {"organize_files", "undo_organize"}
+        requires_arg = response.action not in {"organize_files", "undo_organize", "train_situations"}
         if requires_arg and not response.argument:
             return TurnOutcome(
                 response,

@@ -41,6 +41,7 @@ from ana.core.eq import SocialSignalAnalyzer
 from ana.core.keys import GeminiKeyPool, mask_key
 from ana.core.memory import MemoryStore
 from ana.core.parser import UNKNOWN
+from ana.core.parser import parse as keyword_parse
 from ana.core.training import SituationTrainer
 from ana.voice.cloud_stt import GroqTranscriber
 from ana.voice.speech import (
@@ -465,6 +466,17 @@ class VoiceAndAudioTests(unittest.TestCase):
         frame_16k = resample_int16(frame_48k, 48000, 16000)
         self.assertEqual(frame_16k.shape[0], 320)
         self.assertEqual(frame_16k.dtype, np.int16)
+
+    def test_bare_parser_prefixes_and_open_app_website_delegation(self) -> None:
+        self.assertIsNone(keyword_parse("open"))
+        self.assertIsNone(keyword_parse("read"))
+        self.assertIsNone(keyword_parse("delete"))
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = ActionContext(Config(root=Path(tmp)))
+            with mock.patch("ana.actions.browser_open.webbrowser.open") as wb_open:
+                res = open_app.run("youtube", ctx)
+            self.assertTrue(res.ok)
+            wb_open.assert_called_once_with("https://www.youtube.com")
 
 
 if __name__ == "__main__":

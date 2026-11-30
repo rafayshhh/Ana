@@ -40,6 +40,7 @@ class AnaWindow(QWidget):
         super().__init__()
         self._config = config
         self._drag_offset: QPoint | None = None
+        self._user_moved = False
 
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if config.always_on_top:
@@ -139,6 +140,12 @@ class AnaWindow(QWidget):
         self._dialogue.set_anchor(frame)
         self._input.set_anchor(frame)
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._config.start_position is None and not self._user_moved:
+            self._place_window()
+        self._sync_satellites()
+
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
         self._sync_satellites()
@@ -156,6 +163,7 @@ class AnaWindow(QWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._user_moved = True
             self.move(event.globalPosition().toPoint() - self._drag_offset)
             event.accept()
 
