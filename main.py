@@ -11,6 +11,11 @@ else:
     ROOT = Path(__file__).resolve().parent
 os.chdir(ROOT)
 
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+
 
 def _write_startup_failure(exc: BaseException) -> None:
     """pythonw has no console, so a failed start is recorded in the log file."""

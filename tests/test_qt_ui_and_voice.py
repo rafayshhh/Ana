@@ -25,6 +25,7 @@ from ana.ui.dialogue import DialoguePanel
 from ana.ui.hologram import HologramMood, HologramRenderer
 from ana.ui.organize_preview import OrganizePreviewWindow
 from ana.ui.results import FileResultsWindow
+from ana.voice.hotkey import HotkeyListener
 from ana.voice.listener import VoiceListener
 from ana.voice.wake_listener import WakeWordListener
 
@@ -122,6 +123,22 @@ class VoiceAndAudioQtTests(unittest.TestCase):
         wake._no_mic = True
         wake.resume()
         self.assertFalse(wake.running)
+
+    def test_hotkey_listener_registers_primary_and_ctrl_space(self) -> None:
+        _ensure_qapp()
+        hk = HotkeyListener(Config())
+        added: list[str] = []
+        removed: list[object] = []
+        fake_kb = mock.Mock()
+        fake_kb.add_hotkey.side_effect = lambda key, _cb: (added.append(key), f"h:{key}")[1]
+        fake_kb.remove_hotkey.side_effect = removed.append
+        with mock.patch.dict(sys.modules, {"keyboard": fake_kb}):
+            self.assertTrue(hk.start())
+            self.assertTrue(hk.active)
+            self.assertEqual(added, ["f9", "ctrl+space"])
+            hk.stop()
+            self.assertFalse(hk.active)
+            self.assertEqual(removed, ["h:f9", "h:ctrl+space"])
 
 
 class UiTests(unittest.TestCase):

@@ -25,29 +25,35 @@ class HotkeyListener(QObject):
     def __init__(self, config: Config, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._hotkey = config.voice.hotkey
-        self._handle = None
+        self._handles: list[object] = []
 
     @property
     def active(self) -> bool:
-        return self._handle is not None
+        return bool(self._handles)
 
     def start(self) -> bool:
-        if not self._hotkey or self._handle is not None:
-            return self._handle is not None
+        if not self._hotkey or self._handles:
+            return bool(self._handles)
+
+        keys_to_bind = [self._hotkey]
+        if self._hotkey.lower() != "ctrl+space":
+            keys_to_bind.append("ctrl+space")
 
         try:
             import keyboard
 
-            self._handle = keyboard.add_hotkey(self._hotkey, self._on_press)
-            log.info("Push-to-talk hotkey %s registered", self._hotkey.upper())
-            return True
+            for key in keys_to_bind:
+                handle = keyboard.add_hotkey(key, self._on_press)
+                self._handles.append(handle)
+                log.info("Push-to-talk hotkey %s registered", key.upper())
+            return bool(self._handles)
         except Exception:
             # Typically a permissions problem installing the low-level hook.
             log.exception(
-                "Could not register the %s hotkey; use double-click or Space to wake FEX",
+                "Could not register the %s hotkey; use double-click or Space to wake Ana",
                 self._hotkey.upper(),
             )
-            self._handle = None
+            self._handles.clear()
             return False
 
     def _on_press(self) -> None:
@@ -64,15 +70,16 @@ class HotkeyListener(QObject):
         self.pressed.emit()
 
     def stop(self) -> None:
-        if self._handle is None:
+        if not self._handles:
             return
         try:
             import keyboard
 
-            keyboard.remove_hotkey(self._handle)
+            for handle in self._handles:
+                keyboard.remove_hotkey(handle)
             keyboard.unhook_all()  # drop the low-level hook too, so exit is clean
             log.info("Hotkey %s released", self._hotkey.upper())
         except Exception:
             log.exception("Could not remove the %s hotkey", self._hotkey)
         finally:
-            self._handle = None
+            self._handles.clear()

@@ -18,7 +18,7 @@ import wave
 from pathlib import Path
 
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QUrl, pyqtSignal, pyqtSlot
-from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PyQt6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
 from ana.core.config import Config
 from ana.core.keys import GeminiKeyPool
@@ -280,6 +280,9 @@ class VoiceResponder(QObject):
             return
         self._cleanup_file()
         self._current_file = path
+        default_out = QMediaDevices.defaultAudioOutput()
+        if not default_out.isNull():
+            self._output.setDevice(default_out)
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         self.started.emit()
         self._player.play()
