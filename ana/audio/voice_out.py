@@ -17,11 +17,11 @@ import threading
 import wave
 from pathlib import Path
 
-from dotenv import load_dotenv
 from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QUrl, pyqtSignal, pyqtSlot
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 from ana.core.config import Config
+from ana.core.keys import GeminiKeyPool
 
 log = logging.getLogger(__name__)
 
@@ -71,6 +71,7 @@ class VoiceResponder(QObject):
     def __init__(self, config: Config, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._config = config
+        self._key_pool = GeminiKeyPool(config.root)
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
         self._cancel_lock = threading.Lock()
@@ -166,45 +167,48 @@ class VoiceResponder(QObject):
         self._emit_safe(self._worker_ready, str(path), token)
 
     def _synth_gemini(self, text: str, emotion: str) -> Path | None:
-        load_dotenv(self._config.root / ".env")
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not api_key:
+        candidates = self._key_pool.candidates(self._config.tts.model)
+        if not candidates:
             return None
         try:
             from google import genai
             from google.genai import types
-
-            cue = EMOTION_CUES.get(emotion, EMOTION_CUES["warm"])
-            prompt = f"{cue}: {text}"
-            client = genai.Client(api_key=api_key)
-            response = client.models.generate_content(
-                model=self._config.tts.model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    response_modalities=["AUDIO"],
-                    speech_config=types.SpeechConfig(
-                        voice_config=types.VoiceConfig(
-                            prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                voice_name=self._config.tts.voice_name
-                            )
-                        )
-                    ),
-                    http_options=types.HttpOptions(
-                        timeout=max(10_000, int(self._config.tts.timeout_s * 1000))
-                    ),
-                ),
-            )
-            parts = response.candidates[0].content.parts
-            audio_bytes = next(
-                (p.inline_data.data for p in parts if getattr(p, "inline_data", None)),
-                None,
-            )
-            if not audio_bytes:
-                return None
-            return _write_pcm_wav(audio_bytes, sample_rate=24000)
-        except (ImportError, OSError, RuntimeError, ValueError, KeyError, IndexError) as exc:
-            log.warning("Gemini TTS failed (%s), falling back", type(exc).__name__)
+        except ImportError:
             return None
+
+        cue = EMOTION_CUES.get(emotion, EMOTION_CUES["warm"])
+        prompt = f"{cue}: {text}"
+        for key_num, api_key in candidates:
+            try:
+                client = genai.Client(api_key=api_key)
+                response = client.models.generate_content(
+                    model=self._config.tts.model,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        response_modalities=["AUDIO"],
+                        speech_config=types.SpeechConfig(
+                            voice_config=types.VoiceConfig(
+                                prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                    voice_name=self._config.tts.voice_name
+                                )
+                            )
+                        ),
+                        http_options=types.HttpOptions(
+                            timeout=max(10_000, int(self._config.tts.timeout_s * 1000))
+                        ),
+                    ),
+                )
+                parts = response.candidates[0].content.parts
+                audio_bytes = next(
+                    (p.inline_data.data for p in parts if getattr(p, "inline_data", None)),
+                    None,
+                )
+                if audio_bytes:
+                    self._key_pool.mark_success(key_num, self._config.tts.model)
+                    return _write_pcm_wav(audio_bytes, sample_rate=24000)
+            except Exception as exc:  # noqa: BLE001
+                self._key_pool.mark_failure(key_num, exc, self._config.tts.model)
+        return None
 
     def _synth_edge(self, text: str) -> Path | None:
         try:

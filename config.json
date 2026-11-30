@@ -107,7 +107,12 @@
   },
   "llm": {
     "enabled": true,
-    "model": "gemini-2.5-flash",
+    "model": "gemini-3.5-flash",
+    "fallback_models": [
+      "gemini-3.5-flash-lite",
+      "gemini-flash-latest",
+      "gemini-3.1-pro-preview"
+    ],
     "timeout_s": 8,
     "cache_size": 128
   },

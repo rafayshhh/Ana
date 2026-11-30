@@ -23,6 +23,7 @@ import requests
 from dotenv import load_dotenv
 
 from ana.core.config import Config
+from ana.core.keys import GeminiKeyPool
 from ana.core.parser import normalise
 from ana.voice.gain import peak_and_rms
 
@@ -135,7 +136,7 @@ class GroqTranscriber:
             return CloudResult("", "hint-echo")
 
         if _has_arabic_script(text) and self._config.llm.enabled:
-            roman = _romanize(text, self._config.llm.model)
+            roman = _romanize(text, self._config.llm.model, root=self._config.root)
             if roman:
                 text = roman
 
@@ -209,34 +210,41 @@ def _has_arabic_script(text: str) -> bool:
     return bool(_ARABIC_SCRIPT.search(text or ""))
 
 
-def _romanize(text: str, model: str) -> str | None:
+def _romanize(text: str, model: str, root: Path | None = None) -> str | None:
     """Ask Gemini for Hinglish spelling. Returns None when that is not possible."""
-    gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if not gemini_key:
-        log.info("Transcript still has Arabic script and GEMINI_API_KEY is not set")
+    pool = GeminiKeyPool(root)
+    candidates = pool.candidates(model)
+    if not candidates:
+        log.info("Transcript still has Arabic script and no Gemini API key is set")
         return None
     try:
         from google import genai
         from google.genai import types
-
-        client = genai.Client(api_key=gemini_key)
-        response = client.models.generate_content(
-            model=model,
-            contents=(
-                "Rewrite the following in Roman Urdu (Hinglish spelling). "
-                "Keep English words unchanged. Return only the rewritten text.\n"
-                f"{text}"
-            ),
-            config=types.GenerateContentConfig(
-                temperature=0,
-                http_options=types.HttpOptions(timeout=15000),
-            ),
-        )
-        rewritten = (response.text or "").strip()
-    except Exception:
-        log.exception("Could not rewrite the transcript into Roman Urdu")
+    except ImportError:
         return None
-    return rewritten or None
+
+    for key_num, gemini_key in candidates:
+        try:
+            client = genai.Client(api_key=gemini_key)
+            response = client.models.generate_content(
+                model=model,
+                contents=(
+                    "Rewrite the following in Roman Urdu (Hinglish spelling). "
+                    "Keep English words unchanged. Return only the rewritten text.\n"
+                    f"{text}"
+                ),
+                config=types.GenerateContentConfig(
+                    temperature=0,
+                    http_options=types.HttpOptions(timeout=15000),
+                ),
+            )
+            rewritten = (response.text or "").strip()
+            pool.mark_success(key_num, model)
+            if rewritten:
+                return rewritten
+        except Exception as exc:  # noqa: BLE001
+            pool.mark_failure(key_num, exc, model)
+    return None
 
 
 def _note_transcript(text: str, enabled: bool) -> None:

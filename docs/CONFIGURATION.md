@@ -6,14 +6,19 @@ Ana is configured through `config.json` (structural settings), `.env` (secrets),
 
 ## 1. Environment Variables (`.env`)
 
-Create `ana/.env` (gitignored) for sensitive credentials:
+Create `ana/.env` (gitignored; see `.env.example`) for sensitive credentials:
 
 ```env
-GEMINI_API_KEY=your_google_gemini_api_key_here
+GEMINI_API_KEY=your_primary_gemini_api_key
+GEMINI_API_KEY_2=your_second_gemini_api_key
+GEMINI_API_KEY_3=your_third_gemini_api_key
+GROQ_API_KEY=your_groq_api_key
 ```
 
-- `GEMINI_API_KEY` is loaded via `python-dotenv` at startup in `main.py` / `ana/core/config.py`.
-- If `GEMINI_API_KEY` is missing or hits quota limits (`429 RESOURCE_EXHAUSTED`), Ana automatically falls back to deterministic command parsing + `_offline_fallback()` conversational replies.
+- `GEMINI_API_KEY`, `GEMINI_API_KEY_2`, and `GEMINI_API_KEY_3` (or comma-separated `GEMINI_API_KEYS`) are managed by `GeminiKeyPool` (`ana/core/keys.py`).
+- If one Gemini key hits `429 RESOURCE_EXHAUSTED`, auth failure, or timeout, Ana automatically shifts to the next healthy key in the same turn across `AnaBrain`, Gemini TTS, and Hinglish romanization.
+- `GROQ_API_KEY` powers fast `whisper-large-v3` speech-to-text in `ana/voice/cloud_stt.py`.
+- If all Gemini keys and fallback models are unavailable, Ana falls back seamlessly to deterministic command parsing + `_offline_fallback()`.
 
 ---
 
@@ -32,9 +37,10 @@ GEMINI_API_KEY=your_google_gemini_api_key_here
 
 ### `llm` (`LlmSettings`)
 - `enabled` (`bool`): Toggle Gemini conversational/NLU brain.
-- `model` (`str`): Gemini model ID (e.g. `"gemini-2.5-flash"`).
-- `temperature` (`float`): Response creativity (`0.0`–`1.0`).
-- `max_tokens` (`int`): Max output tokens per turn.
+- `model` (`str`): Primary Gemini model ID (default `"gemini-3.5-flash"`).
+- `fallback_models` (`list[str]`): Ordered fallback models (default `["gemini-3.5-flash-lite", "gemini-flash-latest", "gemini-3.1-pro-preview"]`) tried across the key pool if the primary model exhausts quota.
+- `timeout_s` (`float`): Per-request timeout in seconds.
+- `cache_size` (`int`): Offline LRU cache size.
 
 ### `ui` (`UiSettings`)
 - `hologram_size` (`int`): Width/height of the hologram canvas in pixels.

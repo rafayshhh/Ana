@@ -135,7 +135,12 @@ DEFAULTS: dict = {
     },
     "llm": {
         "enabled": True,
-        "model": "gemini-2.5-flash",
+        "model": "gemini-3.5-flash",
+        "fallback_models": [
+            "gemini-3.5-flash-lite",
+            "gemini-flash-latest",
+            "gemini-3.1-pro-preview",
+        ],
         "timeout_s": 8,
         "cache_size": 128,
     },
@@ -271,7 +276,12 @@ class SoundSettings:
 @dataclass(frozen=True)
 class LlmSettings:
     enabled: bool = True
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash"
+    fallback_models: tuple[str, ...] = (
+        "gemini-3.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-3.1-pro-preview",
+    )
     timeout_s: float = 8.0
     cache_size: int = 128
 
@@ -538,6 +548,10 @@ def load_config(root: Path = PROJECT_ROOT) -> Config:
     llm = LlmSettings(
         enabled=bool(llm_data.get("enabled", True)),
         model=str(llm_data.get("model", LlmSettings.model)),
+        fallback_models=_str_sequence(
+            llm_data.get("fallback_models"),
+            LlmSettings.fallback_models,
+        ),
         timeout_s=_float(llm_data, "timeout_s", 8.0),
         cache_size=_int(llm_data, "cache_size", 128),
     )

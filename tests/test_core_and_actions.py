@@ -30,6 +30,7 @@ from ana.core.config import (
     load_config,
 )
 from ana.core.eq import SocialSignalAnalyzer
+from ana.core.keys import GeminiKeyPool, mask_key
 from ana.core.memory import MemoryStore
 from ana.core.parser import UNKNOWN
 from ana.voice.cloud_stt import GroqTranscriber
@@ -193,6 +194,78 @@ class BrainAndMemoryTests(unittest.TestCase):
                 VoiceResponder._cleanup_file(fake_responder)
             self.assertIsNone(fake_responder._current_file)
             fake_responder._player.setSource.assert_called_once()
+
+    def test_three_gemini_key_failover_and_model_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {
+                "GEMINI_API_KEY": "key-one-1111",
+                "GEMINI_API_KEY_2": "key-two-2222",
+                "GEMINI_API_KEY_3": "key-three-3333",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                pool = GeminiKeyPool(Path(tmp))
+                self.assertEqual(pool.count, 3)
+                self.assertEqual(mask_key("key-one-1111"), "...1111")
+
+                cfg = Config(
+                    root=Path(tmp),
+                    llm=LlmSettings(
+                        enabled=True,
+                        model="gemini-2.5-flash",
+                        fallback_models=("gemini-2.5-pro",),
+                    ),
+                )
+                brain = AnaBrain(cfg)
+                seen: list[tuple[str, str]] = []
+
+                def fake_client(api_key: str):
+                    return api_key
+
+                def fake_request(client, text: str, social, model: str | None = None) -> str:
+                    seen.append((client, model or cfg.llm.model))
+                    if client == "key-one-1111":
+                        raise RuntimeError("429 RESOURCE_EXHAUSTED")
+                    if client == "key-two-2222":
+                        raise RuntimeError("401 API_KEY_INVALID")
+                    return '{"action":"chat","target":"","reply":"I am right here with you.","emotion":"warm","keep_listening":true}'
+
+                with (
+                    mock.patch.object(brain, "_client_for_key", side_effect=fake_client),
+                    mock.patch.object(brain, "_request", side_effect=fake_request),
+                ):
+                    resp = brain.respond("hey ana")
+
+                self.assertEqual(resp.source, "gemini")
+                self.assertEqual(resp.reply, "I am right here with you.")
+                self.assertEqual(
+                    seen,
+                    [
+                        ("key-one-1111", "gemini-2.5-flash"),
+                        ("key-two-2222", "gemini-2.5-flash"),
+                        ("key-three-3333", "gemini-2.5-flash"),
+                    ],
+                )
+
+                # Now simulate all 3 keys hitting 429 on primary model -> shifts to fallback_models
+                seen_models: list[tuple[str, str]] = []
+
+                def fake_model_fallback(client, text: str, social, model: str | None = None) -> str:
+                    active = model or cfg.llm.model
+                    seen_models.append((client, active))
+                    if active == "gemini-2.5-flash":
+                        raise RuntimeError("429 RESOURCE_EXHAUSTED")
+                    return '{"action":"chat","target":"","reply":"Switched to Pro cleanly.","emotion":"attentive","keep_listening":true}'
+
+                brain2 = AnaBrain(cfg)
+                with (
+                    mock.patch.object(brain2, "_client_for_key", side_effect=fake_client),
+                    mock.patch.object(brain2, "_request", side_effect=fake_model_fallback),
+                ):
+                    resp2 = brain2.respond("still there?")
+
+                self.assertEqual(resp2.source, "gemini")
+                self.assertEqual(resp2.reply, "Switched to Pro cleanly.")
+                self.assertIn(("key-one-1111", "gemini-2.5-pro"), seen_models)
 
 
 class OrganizeAndActionTests(unittest.TestCase):

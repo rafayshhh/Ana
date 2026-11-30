@@ -9,16 +9,14 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from dotenv import load_dotenv
-
 from ana.core.config import Config
 from ana.core.eq import SocialRead, SocialSignalAnalyzer
+from ana.core.keys import GeminiKeyPool, mask_key
 from ana.core.memory import MemoryStore
 from ana.core.parser import (
     ALLOWED_ACTIONS,
@@ -218,9 +216,23 @@ class AnaBrain:
         self.analyzer = analyzer or SocialSignalAnalyzer()
         self._cache: OrderedDict[str, BrainResponse] = OrderedDict()
         self._lock = threading.Lock()
+        self._key_pool = GeminiKeyPool(config.root)
+        self._clients: dict[str, object] = {}
         self._client = None
         self._client_ready = False
         self._unavailable_logged = False
+
+    def _client_for_key(self, api_key: str):
+        with self._lock:
+            cached = self._clients.get(api_key)
+            if cached is not None:
+                return cached
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+        with self._lock:
+            self._clients[api_key] = client
+        return client
 
     def _ensure_client(self):
         with self._lock:
@@ -232,18 +244,20 @@ class AnaBrain:
                 self._client_ready = True
                 return None
 
-            load_dotenv(self._config.root / ".env")
-            api_key = os.environ.get(API_KEY_ENV, "").strip()
-            if not api_key:
+            keys = self._key_pool.refresh()
+            if not keys:
                 self._warn_unavailable(f"{API_KEY_ENV} is not set, using offline fallback")
                 self._client_ready = True
                 return None
 
             try:
-                from google import genai
-
-                self._client = genai.Client(api_key=api_key)
-                log.info("Ana Gemini brain ready (model %s)", self._config.llm.model)
+                self._client = self._client_for_key(keys[0])
+                log.info(
+                    "Ana Gemini brain ready (model %s, %d key(s), primary %s)",
+                    self._config.llm.model,
+                    len(keys),
+                    mask_key(keys[0]),
+                )
             except Exception as exc:  # noqa: BLE001
                 self._warn_unavailable(f"could not create Gemini client: {exc}")
                 self._client = None
@@ -310,17 +324,50 @@ class AnaBrain:
         return response
 
     def _respond_uncached(self, text: str, social: SocialRead) -> tuple[BrainResponse, str | None]:
-        client = self._ensure_client()
-        if client is None:
+        if not self._config.llm.enabled:
+            self._warn_unavailable("llm.enabled is false in config.json")
             return self._offline_fallback(text, social), "no key"
 
-        try:
-            raw = self._request(client, text, social)
-        except Exception as exc:  # noqa: BLE001
-            reason = _failure_reason(exc)
-            log.warning("Gemini failed: %s: %s", type(exc).__name__, exc)
-            return self._offline_fallback(text, social), reason
+        self._key_pool.refresh()
+        if self._key_pool.count == 0:
+            client = self._ensure_client()
+            if client is None:
+                return self._offline_fallback(text, social), "no key"
+            try:
+                raw = self._request(client, text, social)
+            except Exception as exc:  # noqa: BLE001
+                reason = _failure_reason(exc)
+                log.warning("Gemini failed: %s: %s", type(exc).__name__, exc)
+                return self._offline_fallback(text, social), reason
+            return self._parse_raw_response(raw, text, social)
 
+        models_to_try: list[str] = []
+        for candidate_model in (self._config.llm.model, *self._config.llm.fallback_models):
+            name = (candidate_model or "").strip()
+            if name and name not in models_to_try:
+                models_to_try.append(name)
+
+        last_reason = "429"
+        for model in models_to_try:
+            for key_num, api_key in self._key_pool.candidates(model):
+                try:
+                    client = self._client_for_key(api_key)
+                    raw = self._request(client, text, social, model=model)
+                except Exception as exc:  # noqa: BLE001
+                    last_reason = self._key_pool.mark_failure(key_num, exc, model)
+                    continue
+
+                response, parse_reason = self._parse_raw_response(raw, text, social)
+                if parse_reason is None:
+                    self._key_pool.mark_success(key_num, model)
+                    return response, None
+                last_reason = parse_reason
+
+        return self._offline_fallback(text, social), last_reason
+
+    def _parse_raw_response(
+        self, raw: str, text: str, social: SocialRead
+    ) -> tuple[BrainResponse, str | None]:
         if not (raw or "").strip():
             log.warning("Gemini returned an empty response")
             return self._offline_fallback(text, social), "invalid json"
@@ -337,23 +384,27 @@ class AnaBrain:
         else:
             log.info("brain=gemini input=%s", shown)
 
-    def _request(self, client, text: str, social: SocialRead) -> str:
+    def _request(self, client, text: str, social: SocialRead, model: str | None = None) -> str:
+        attempts = (1,) if self._key_pool.count > 1 else (1, 2)
         last_error: Exception | None = None
-        for attempt in (1, 2):
+        for attempt in attempts:
             try:
-                return self._request_once(client, text, social)
+                return self._request_once(client, text, social, model=model)
             except TimeoutError as exc:
                 last_error = exc
-                log.warning("Gemini timed out (attempt %s of 2)", attempt)
+                log.warning("Gemini timed out (attempt %s of %s)", attempt, len(attempts))
         assert last_error is not None
         raise last_error
 
-    def _request_once(self, client, text: str, social: SocialRead) -> str:
+    def _request_once(
+        self, client, text: str, social: SocialRead, model: str | None = None
+    ) -> str:
         from google.genai import types
 
         deadline_ms = max(self._config.llm.timeout_ms, GEMINI_MIN_DEADLINE_MS)
         wait_s = max(0.1, self._config.llm.timeout_s)
         outcome: dict = {}
+        active_model = model or self._config.llm.model
 
         sections: list[str] = [f"[SOCIAL & EMOTIONAL READ]\n{social.prompt_hint}"]
         context_block = self.memory.format_context()
@@ -364,7 +415,9 @@ class AnaBrain:
 
         def work() -> None:
             try:
-                outcome["text"] = self._call_model(client, contents, types, deadline_ms)
+                outcome["text"] = self._call_model(
+                    client, contents, types, deadline_ms, model=active_model
+                )
             except Exception as exc:  # noqa: BLE001
                 outcome["error"] = exc
 
@@ -377,14 +430,16 @@ class AnaBrain:
             raise outcome["error"]
         return outcome.get("text") or ""
 
-    def _call_model(self, client, contents: str, types, deadline_ms: int) -> str:
+    def _call_model(
+        self, client, contents: str, types, deadline_ms: int, model: str | None = None
+    ) -> str:
         temperature = (
             self._config.conversation.temperature
             if self._config.conversation.enabled
             else 0.0
         )
         response = client.models.generate_content(
-            model=self._config.llm.model,
+            model=model or self._config.llm.model,
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=SYSTEM_INSTRUCTION,
