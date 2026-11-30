@@ -63,7 +63,9 @@ class DialoguePanel(QWidget):
         self._scroll = QScrollArea(root)
         self._scroll.setWidgetResizable(True)
         self._scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        self._scroll.setStyleSheet("background: transparent;")
+        self._scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        self._scroll.viewport().setAutoFillBackground(False)
+        self._scroll.viewport().setStyleSheet("background: transparent;")
 
         self._text = QLabel("", self._scroll)
         self._text.setObjectName("dialogueText")
@@ -108,7 +110,7 @@ class DialoguePanel(QWidget):
         self.sleep_clicked.emit()
 
     def _resize_to_content(self) -> None:
-        self._text.setFixedWidth(self._panel_width - 34)
+        self._text.setFixedWidth(self._panel_width - 46)
         self._text.adjustSize()
         content_h = self._text.sizeHint().height() + 52
         height = max(84, min(self._max_height, content_h))

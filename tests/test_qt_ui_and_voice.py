@@ -138,6 +138,8 @@ class UiTests(unittest.TestCase):
         panel = DialoguePanel()
         panel.show_message("You look lonely... I can fix that.", status="PRESENT")
         self.assertTrue(panel.isVisible())
+        self.assertFalse(panel._scroll.viewport().autoFillBackground())
+        self.assertIn("transparent", panel._scroll.viewport().styleSheet())
         panel.hide()
 
     def test_speech_bubble_clamped_to_screen(self) -> None:

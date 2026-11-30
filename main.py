@@ -46,14 +46,14 @@ if __name__ == "__main__":
             exit_code = run(autostart="--autostart" in sys.argv)
     except SystemExit as exc:
         raise SystemExit(exc.code) from exc
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         _write_startup_failure(exc)
         try:
             import logging
 
             logging.getLogger("ana").critical("Startup failed", exc_info=True)
             logging.shutdown()
-        except Exception:
+        except Exception:  # noqa: BLE001, S110
             pass
         exit_code = 1
     sys.exit(exit_code)

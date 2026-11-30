@@ -15,9 +15,9 @@ import json
 import logging
 import threading
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Callable
 
 import numpy as np
 
@@ -115,7 +115,7 @@ def describe_input(index: int | None) -> tuple[str, int | None]:
             return str(info["name"]).strip(), None
         info = sd.query_devices(index)
         return str(info["name"]).strip(), index
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         log.warning("Could not name input device %s: %s", index, exc)
         return "unknown", index
 

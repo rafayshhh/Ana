@@ -113,7 +113,7 @@ class FileResultsWindow(QWidget):
             self._title.setText(f"File missing: {path.name}")
             return
         try:
-            os.startfile(str(path))  # noqa: S606 - opening a file the user picked
+            os.startfile(str(path))
             log.info("Opened %s", path)
         except OSError:
             log.exception("Could not open %s", path)

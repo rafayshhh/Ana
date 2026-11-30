@@ -244,7 +244,7 @@ class AnaBrain:
 
                 self._client = genai.Client(api_key=api_key)
                 log.info("Ana Gemini brain ready (model %s)", self._config.llm.model)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 self._warn_unavailable(f"could not create Gemini client: {exc}")
                 self._client = None
             self._client_ready = True
@@ -277,7 +277,7 @@ class AnaBrain:
                     return cached
 
         response, reason = self._respond_uncached(text, social)
-        if response.action in {"chat", "sleep"} or response.reply:
+        if response.action != UNKNOWN and (response.action in {"chat", "sleep"} or response.reply):
             self.memory.add_turn("user", text)
             if response.reply:
                 self.memory.add_turn("ana", response.reply)
@@ -316,7 +316,7 @@ class AnaBrain:
 
         try:
             raw = self._request(client, text, social)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             reason = _failure_reason(exc)
             log.warning("Gemini failed: %s: %s", type(exc).__name__, exc)
             return self._offline_fallback(text, social), reason
@@ -365,7 +365,7 @@ class AnaBrain:
         def work() -> None:
             try:
                 outcome["text"] = self._call_model(client, contents, types, deadline_ms)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001
                 outcome["error"] = exc
 
         worker = threading.Thread(target=work, name="ana-gemini", daemon=True)
@@ -498,7 +498,7 @@ class AnaBrain:
                 )
 
             for trigger, (emotion, primary_reply) in EMOTIONAL_KEYWORDS.items():
-                if trigger in lowered:
+                if re.search(rf"\b{re.escape(trigger)}\b", lowered):
                     return BrainResponse(
                         action="chat",
                         argument="",

@@ -17,7 +17,12 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ana.core.config import load_config
-from ana.voice.speech import describe_input, list_input_devices, resolve_device, sounddevice
+from ana.voice.speech import (
+    describe_input,
+    list_input_devices,
+    resolve_device,
+    sounddevice,
+)
 
 SECONDS = 10
 RATE = 16000
@@ -51,7 +56,7 @@ def main() -> int:
 
     chosen = config.audio.input_device
     index = resolve_device(chosen)
-    name, shown = describe_input(index)
+    name, _shown = describe_input(index)
     print(f"\nUsing {name!r} (config audio.input_device={chosen!r})")
     print("Quiet for the first second, then speak or whisper.\n")
 

@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ana.actions import find_files, open_app, organize_files
 from ana.actions.base import ActionContext
-from ana.audio.voice_out import clean_for_speech
+from ana.audio.voice_out import VoiceResponder, clean_for_speech
 from ana.core.brain import AnaBrain
 from ana.core.config import (
     AudioSettings,
@@ -178,6 +178,21 @@ class BrainAndMemoryTests(unittest.TestCase):
             self.assertEqual(resp.emotion, "guarded_deflection")
             self.assertTrue(resp.keep_listening)
             self.assertEqual(clean_for_speech("Hey *you*... stay **here**."), "Hey you... stay here.")
+
+    def test_offline_word_boundary_and_cleanup_permission_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(root=Path(tmp), llm=LlmSettings(enabled=False))
+            brain = AnaBrain(cfg)
+            resp = brain.respond("I was thinking about work")
+            self.assertNotEqual(resp.emotion, "warm_greeting")
+
+            locked = Path(tmp) / "locked.mp3"
+            locked.write_bytes(b"mp3")
+            fake_responder = mock.Mock(_current_file=locked, _player=mock.Mock())
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("in use")):
+                VoiceResponder._cleanup_file(fake_responder)
+            self.assertIsNone(fake_responder._current_file)
+            fake_responder._player.setSource.assert_called_once()
 
 
 class OrganizeAndActionTests(unittest.TestCase):

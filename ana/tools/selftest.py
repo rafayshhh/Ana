@@ -53,7 +53,7 @@ def _gemini_reachable(config) -> tuple[bool, str]:
         if not text:
             return False, f"model {config.llm.model} returned an empty response"
         return True, f"model {config.llm.model} replied {text[:80]!r}"
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
 
 
@@ -87,7 +87,7 @@ def _microphone(seconds: float = 3.0) -> tuple[bool, str]:
             while time.monotonic() < deadline:
                 frame, _overflow = stream.read(block)
                 levels.append(VadSegmenter.rms(frame.reshape(-1)))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return False, f"{type(exc).__name__}: {exc}"
 
     peak = max(levels) if levels else 0.0

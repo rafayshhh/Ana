@@ -305,7 +305,10 @@ class VoiceResponder(QObject):
         self._current_file = None
         if path is not None:
             self._player.setSource(QUrl())
-            path.unlink(missing_ok=True)
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                log.debug("Could not remove temp TTS file %s yet", path)
 
 
 def _write_pcm_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> Path:

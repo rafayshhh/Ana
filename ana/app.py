@@ -147,6 +147,8 @@ def run(autostart: bool = False) -> int:
             return
 
         voice.cancel()
+        if state is not State.SPEAKING and tts is not None:
+            tts.stop()
         if (
             state is State.SLEEPING
             and not sounds.is_playing

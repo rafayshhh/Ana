@@ -74,7 +74,7 @@ class CommandRunner(QObject):
 
         try:
             response = self.brain.respond(text)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             log.error("pipeline brain error: %s: %s", type(exc).__name__, exc)
             fallback = BrainResponse(
                 action=UNKNOWN,

@@ -49,7 +49,7 @@ class StreamingGain:
         self.noise_floor: float | None = None
 
     def apply(self, frame: np.ndarray) -> tuple[np.ndarray, GainStats]:
-        peak, rms = peak_and_rms(frame)
+        _peak, rms = peak_and_rms(frame)
         if self.noise_floor is None:
             self.noise_floor = rms
         elif rms <= self.noise_floor * self._settings.gate_ratio:

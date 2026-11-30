@@ -1,4 +1,4 @@
-"""List the microphones FEX can use and write them into config.json.
+"""List the microphones Ana can use and write them into config.json.
 
     .\\.venv\\Scripts\\python.exe tests\\list_microphones.py
 
@@ -24,7 +24,7 @@ def main() -> int:
     devices = list_input_devices()
 
     if not devices:
-        print("No microphones found. FEX will fall back to the typed command box.")
+        print("No microphones found. Ana will fall back to the typed command box.")
         entries = ["none detected - plug in a microphone and run this again"]
     else:
         print(f"{len(devices)} microphone(s) found:\n")
