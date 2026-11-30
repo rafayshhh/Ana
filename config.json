@@ -25,7 +25,7 @@
     "active_opacity": 0.96
   },
   "audio": {
-    "input_device": null,
+    "input_device": "TWS",
     "max_gain": 10,
     "target_peak": 0.3,
     "vad_aggressiveness": 1,
@@ -39,7 +39,7 @@
     "model": "vosk-model-small-en-us-0.15",
     "language": "en-us",
     "sample_rate": 16000,
-    "input_device": null,
+    "input_device": "TWS",
     "silence_ms": 1200,
     "max_record_s": 14,
     "speech_start_timeout_s": 7,
@@ -47,11 +47,15 @@
     "hotkey": "f9",
     "_available_input_devices": [
       "0: Microsoft Sound Mapper - Input (MME)",
-      "1: Microphone (High Definition Aud (MME)",
-      "5: Primary Sound Capture Driver (Windows DirectSound)",
-      "6: Microphone (High Definition Audio Device) (Windows DirectSound)",
-      "12: Microphone (High Definition Audio Device) (Windows WASAPI)",
-      "15: Microphone (HD Audio Microphone) (Windows WDM-KS)"
+      "1: Internal Microphone (Conexant I (MME)",
+      "4: Primary Sound Capture Driver (Windows DirectSound)",
+      "5: Internal Microphone (Conexant ISST Audio) (Windows DirectSound)",
+      "9: Internal Microphone (Conexant ISST Audio) (Windows WASAPI)",
+      "10: Microphone Array (Conexant ISST Audio capture) (Windows WDM-KS)",
+      "11: Stereo Mix (Conexant ISST Stereo Mix) (Windows WDM-KS)",
+      "14: Input (Conexant ISST Audio output) (Windows WDM-KS)",
+      "16: Headset (@System32\\drivers\\bthhfenum.sys,#2;%1 Hands-Free%0\r\n;(TWS)) (Windows WDM-KS)",
+      "17: Input () (Windows WDM-KS)"
     ],
     "_input_device_help": "null uses the Windows default. Set an index number or part of a device name from _available_input_devices.",
     "_model_help": "vosk-model-small-en-us-0.15 is ~40MB. For better accuracy use vosk-model-en-us-0.22 (~1.8GB). Downloaded automatically on first run to %USERPROFILE%\\.cache\\vosk."

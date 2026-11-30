@@ -43,7 +43,13 @@ from ana.core.memory import MemoryStore
 from ana.core.parser import UNKNOWN
 from ana.core.training import SituationTrainer
 from ana.voice.cloud_stt import GroqTranscriber
-from ana.voice.speech import Decision, Recorder, VadSegmenter
+from ana.voice.speech import (
+    Decision,
+    Recorder,
+    VadSegmenter,
+    open_rate_for_device,
+    resample_int16,
+)
 
 
 class ConfigTests(unittest.TestCase):
@@ -443,6 +449,22 @@ class VoiceAndAudioTests(unittest.TestCase):
                 res = groq.transcribe(audio, 16000)
             romanize_mock.assert_not_called()
             self.assertEqual(res.text, "کروم کھولو")
+
+    def test_bluetooth_tws_rate_fallback_and_resample(self) -> None:
+        fake_sd = mock.Mock()
+        fake_sd.query_devices.return_value = {"default_samplerate": 8000}
+
+        def check_settings(*, device=None, samplerate=None, channels=1, dtype="int16"):
+            if samplerate != 48000:
+                raise RuntimeError("Sample format not supported")
+
+        fake_sd.check_input_settings.side_effect = check_settings
+        self.assertEqual(open_rate_for_device(fake_sd, 16, 16000), 48000)
+
+        frame_48k = np.full(960, 1000, dtype=np.int16)
+        frame_16k = resample_int16(frame_48k, 48000, 16000)
+        self.assertEqual(frame_16k.shape[0], 320)
+        self.assertEqual(frame_16k.dtype, np.int16)
 
 
 if __name__ == "__main__":

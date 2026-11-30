@@ -106,6 +106,40 @@ def resolve_device(setting: int | str | None) -> int | None:
     return None
 
 
+def open_rate_for_device(sd, device: int | None, target_rate: int, channels: int = 1) -> int:
+    """Return `target_rate` if supported, else the first supported rate (e.g. 48000 for Bluetooth TWS)."""
+    candidates: list[int] = [target_rate]
+    try:
+        info = sd.query_devices(device, "input") if device is not None else sd.query_devices(kind="input")
+        default_sr = int(info.get("default_samplerate") or 0)
+        if default_sr > 0:
+            candidates.append(default_sr)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("Could not query default sample rate for device %s: %s", device, exc)
+    for fallback in (48000, 44100, 16000, 8000):
+        if fallback not in candidates:
+            candidates.append(fallback)
+
+    for sr in candidates:
+        try:
+            sd.check_input_settings(device=device, samplerate=sr, channels=channels, dtype="int16")
+            return sr
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Sample rate %d unsupported on device %s: %s", sr, device, exc)
+    return target_rate
+
+
+def resample_int16(frame: np.ndarray, src_rate: int, dst_rate: int) -> np.ndarray:
+    """Resample mono int16 audio from `src_rate` to `dst_rate`."""
+    if src_rate == dst_rate or frame.size == 0:
+        return frame
+    dst_len = max(1, round(frame.size * dst_rate / src_rate))
+    x_old = np.linspace(0.0, 1.0, num=frame.size, endpoint=False)
+    x_new = np.linspace(0.0, 1.0, num=dst_len, endpoint=False)
+    resampled = np.interp(x_new, x_old, frame.astype(np.float32))
+    return np.clip(np.rint(resampled), -32768, 32767).astype(np.int16)
+
+
 def describe_input(index: int | None) -> tuple[str, int | None]:
     """Name and index of the device a recording will actually use."""
     sd = sounddevice()
@@ -194,7 +228,8 @@ class Recorder:
 
         device = resolve_device(self._chosen_device())
         rate = self._settings.sample_rate
-        frame_samples = max(1, round(rate * FRAME_MS / 1000))
+        capture_rate = open_rate_for_device(sd, device, rate, channels=1)
+        capture_samples = max(1, round(capture_rate * FRAME_MS / 1000))
         active_threshold = self._audio.vad_threshold()
         segmenter = VadSegmenter(
             self._settings,
@@ -207,13 +242,13 @@ class Recorder:
         started = False
 
         name, index = describe_input(device)
-        log.info("pipeline audio: device=%r index=%s rate=%d", name, index, rate)
+        log.info("pipeline audio: device=%r index=%s rate=%d capture_rate=%d", name, index, rate, capture_rate)
         levels: list[float] = []
         with sd.InputStream(
-            samplerate=rate,
+            samplerate=capture_rate,
             channels=1,
             dtype="int16",
-            blocksize=frame_samples,
+            blocksize=capture_samples,
             device=device,
         ) as stream:
             while True:
@@ -222,10 +257,10 @@ class Recorder:
                     self._log_level(levels, name, index, rate, active_threshold)
                     return None
 
-                frame, overflowed = stream.read(frame_samples)
+                frame, overflowed = stream.read(capture_samples)
                 if overflowed:
                     log.debug("Input overflow while recording")
-                frame = frame.reshape(-1)
+                frame = resample_int16(frame.reshape(-1), capture_rate, rate)
                 levels.append(VadSegmenter.rms(frame))
 
                 decision = segmenter.feed(frame)

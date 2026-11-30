@@ -16,8 +16,14 @@ from PyQt6.QtCore import QMetaObject, QObject, Qt, pyqtSignal, pyqtSlot
 
 from ana.core.config import Config
 from ana.voice.gain import StreamingGain
-from ana.voice.speech import NoMicrophoneError, resolve_device, sounddevice
-from ana.voice.wakeword import WakeWordDetector, build_detector
+from ana.voice.speech import (
+    NoMicrophoneError,
+    open_rate_for_device,
+    resample_int16,
+    resolve_device,
+    sounddevice,
+)
+from ana.voice.wakeword import FRAME_MS, WakeWordDetector, build_detector
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +55,8 @@ class WakeWordListener(QObject):
         self._stream_closed.set()
         self._muted = False
         self._no_mic = False
+        self._capture_rate = self._detector.sample_rate
+        self._capture_samples = self._detector.frame_samples
         self._last_fired = 0.0
         self._errors: list[str] = []
         self._errors_lock = threading.Lock()
@@ -123,13 +131,15 @@ class WakeWordListener(QObject):
                     if stream is None:
                         return  # no microphone, nothing to wait for
 
-                frame, overflowed = stream.read(self._detector.frame_samples)
+                frame, overflowed = stream.read(self._capture_samples)
                 if overflowed:
                     log.debug("Input overflow while waiting for the wake word")
                 if not self._active.is_set():
                     continue  # paused mid-read, drop this frame
 
-                raw = frame.reshape(-1)
+                raw = resample_int16(
+                    frame.reshape(-1), self._capture_rate, self._detector.sample_rate
+                )
                 gained, stats = self._gain.apply(raw)
                 if self._detector.process(gained) and self._cooldown_passed():
                     log.info(
@@ -163,16 +173,23 @@ class WakeWordListener(QObject):
         self._gain = StreamingGain(self._config.audio)
         self._detector.prepare()
         self._detector.reset()
+        target_rate = self._detector.sample_rate
+        self._capture_rate = open_rate_for_device(sd, device, target_rate, channels=1)
+        self._capture_samples = max(1, round(self._capture_rate * FRAME_MS / 1000))
         stream = sd.InputStream(
-            samplerate=self._detector.sample_rate,
+            samplerate=self._capture_rate,
             channels=1,
             dtype="int16",
-            blocksize=self._detector.frame_samples,
+            blocksize=self._capture_samples,
             device=device,
         )
         stream.start()
         self._stream_closed.clear()
-        log.info("Listening for the wake word")
+        log.info(
+            "Listening for the wake word (device=%s capture_rate=%d)",
+            device,
+            self._capture_rate,
+        )
         return stream
 
     def _close(self, stream):
