@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from datetime import datetime
 
 from dotenv import load_dotenv
 from PyQt6.QtCore import QLockFile, QObject, QTimer, pyqtSignal
@@ -18,6 +19,7 @@ from ana.core.autostart import disable as disable_autostart
 from ana.core.autostart import enable as enable_autostart
 from ana.core.autostart import is_enabled as autostart_enabled
 from ana.core.config import Config, load_config
+from ana.core.eq import time_bucket
 from ana.core.log import setup_logging
 from ana.core.runner import CommandRunner, TurnOutcome
 from ana.core.state import State, StateMachine
@@ -161,8 +163,25 @@ def run(autostart: bool = False) -> int:
         if state is State.WAKING:
             machine.hold_waking(True)
             sounds.play_wake()
+            _show_wake_presence()
         elif state is State.WORKING:
             sounds.play_task()
+
+    def _show_wake_presence() -> None:
+        if machine.in_conversation:
+            return
+        mem = runner.brain.memory
+        loops = mem.open_loops()
+        bucket = time_bucket(datetime.now().hour)
+        name = mem.user_name()
+        prefix = f"Hey {name}" if name else "Hey"
+        if loops:
+            greeting = f"{prefix}... how did things go with {loops[-1]}?"
+        elif bucket == "late_night":
+            greeting = f"{prefix}... up late again? Talk to me."
+        else:
+            return
+        window.show_dialogue(greeting, status="with you", duration_ms=config.ui.bubble_ms)
 
     def resume_wake_word() -> None:
         sounds = services.get("sounds")
@@ -255,7 +274,7 @@ def run(autostart: bool = False) -> int:
 
         if display_text:
             duration = None if resp.keep_listening else config.ui.bubble_ms
-            window.show_dialogue(display_text, status="PRESENT", duration_ms=duration)
+            window.show_dialogue(display_text, status="with you", duration_ms=duration)
 
         tts = services.get("tts")
         if tts is not None and display_text and tts.speak(display_text, resp.emotion):

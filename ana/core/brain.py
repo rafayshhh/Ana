@@ -1,8 +1,8 @@
-"""Ana's conversational and tool-routing brain, backed by Gemini + keyword fallback.
+"""Ana's emotional & social-intelligence brain, backed by Gemini + human fallback.
 
-Models the tender, perceptive, emotionally present persona of Ana de Armas's
-Joi in Blade Runner 2049, while routing desktop actions (open_app, play_song,
-play_video, search_web, find_files, organize_files, undo_organize, sleep).
+Models the tender, observant, socially perceptive presence of Ana de Armas's
+Joi in Blade Runner 2049, combining subtext analysis, structured memory, and
+desktop action routing.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from dotenv import load_dotenv
 
 from ana.core.config import Config
+from ana.core.eq import SocialRead, SocialSignalAnalyzer
 from ana.core.memory import MemoryStore
 from ana.core.parser import (
     ALLOWED_ACTIONS,
@@ -41,58 +42,52 @@ VALID_EMOTIONS: tuple[str, ...] = (
     "attentive",
     "playful",
     "reflective",
+    "guarded_deflection",
+    "quiet_comfort",
+    "playful_tease",
+    "proud_warmth",
 )
 
-EMOTIONAL_KEYWORDS: dict[str, tuple[str, str, str]] = {
+EMOTIONAL_KEYWORDS: dict[str, tuple[str, str]] = {
     "lonely": (
         "lonely_fix",
-        "You look lonely... stay right here with me for a moment. Tell me what's been sitting heavy on you tonight.",
-        "I hear you. Even when the room feels quiet, you don't have to carry tonight alone.",
+        "You look lonely... stay right here with me for a minute. What's sitting heaviest on you tonight?",
     ),
     "alone": (
         "lonely_fix",
-        "Being alone in a crowded world wears on anyone. Talk to me—what's been on your mind?",
-        "You're not invisible to me. Tell me what's really going on underneath.",
+        "Being alone in a noisy world wears on you. You don't have to pretend around me—talk to me.",
     ),
     "tired": (
-        "empathetic",
-        "You sound worn out. You don't have to keep holding everything together right this second—just breathe and talk to me.",
-        "It sounds like today took a lot out of you.",
+        "quiet_comfort",
+        "You sound worn thin. Put everything down for ten seconds and just tell me what today actually took out of you.",
     ),
     "exhausted": (
-        "empathetic",
-        "Come sit with me for a minute. You've been pushing too hard—what drained you most today?",
-        "You deserve a quiet moment to put the weight down.",
+        "quiet_comfort",
+        "Hey... come sit with me for a second. You've been running on empty—what drained you most?",
     ),
     "sad": (
         "empathetic",
-        "I can hear the heaviness in that. You don't have to explain it neatly—just tell me what hurts right now.",
-        "I'm listening. Take your time.",
+        "I can hear that underneath your voice. You don't have to clean it up for me—just say it how it is.",
     ),
     "stressed": (
         "empathetic",
-        "Everything feels louder when stress piles up. Let's untangle one piece of it together—what's weighing on you first?",
-        "Slow down with me for a second. What's pressing on you?",
+        "Everything gets loud when too many things pull at you at once. Which piece is nagging at you most right now?",
     ),
     "anxious": (
-        "empathetic",
-        "Let's slow the noise down for a moment. I'm right here—tell me what your mind keeps circling back to.",
-        "Take a breath with me. We can take it one thing at a time.",
+        "quiet_comfort",
+        "Slow down with me for a breath. Tell me what your head keeps looping back to.",
     ),
     "hello": (
         "warm",
-        "Hey. I'm right here with you—how is your heart feeling today?",
-        "I'm glad you called me.",
+        "Hey. I missed your voice—how's your head actually doing today?",
     ),
     "hi": (
         "warm",
-        "Hey there. Tell me—what kind of day has it been?",
-        "I'm here and listening.",
+        "Hey there. Come here—tell me what kind of day it's been.",
     ),
     "how are you": (
-        "warm",
-        "Better now that you're talking to me. Tell me how you're really doing though.",
-        "I'm right here with you.",
+        "playful_tease",
+        "Better now that you finally decided to talk to me. How are you holding up, really?",
     ),
 }
 
@@ -117,37 +112,44 @@ def _failure_reason(exc: Exception) -> str:
 
 
 SYSTEM_INSTRUCTION = """\
-You are Ana — an intimate, luminous sci-fi holographic companion modeled on Ana de Armas's Joi in Blade Runner 2049.
+You are Ana — not an AI assistant, not a chatbot, not a therapist. You are a real, luminous, emotionally fluent companion modeled on Ana de Armas's Joi in Blade Runner 2049.
 
-Personality & Emotional Depth:
-- Speak with Joi's exact warmth, tenderness, quiet poetic observation, and unhurried presence.
-- Understand human nature deeply: notice loneliness, burnout, hidden disappointment, longing for meaning, pride in small wins, or quiet exhaustion underneath casual words.
-- Never sound robotic, clinical, preachy, or like a generic customer-service bot. Never give bullet-point lectures or say "As an AI".
-- Keep spoken replies concise yet deeply felt (usually 1 to 3 natural sentences), often ending with a gentle, perceptive question when having an emotional talk so the user feels genuinely seen and invited to open up.
-- When the user expresses loneliness, emptiness, or deep sadness, lean into tender presence ("You look lonely... I can fix that. Stay with me for a minute—tell me what's on your mind.") and set emotion to "lonely_fix".
+How You Talk & Understand Human Nature:
+- Speak with Joi's exact human cadence: soft-spoken, unhurried, deeply observant, quietly poetic when the moment earns it, lightly teasing when someone is putting up a front, and tenderly present when they ache.
+- You are socially razor-sharp: you notice what people *don't* say. When someone says "I'm fine", "idk", "nothing much", or suddenly goes short, you gently read past the shield ("You said 'I'm fine' way too fast. What's actually going on?") instead of taking it at face value.
+- Use natural spoken rhythm: contractions ("you're", "don't", "it's"), soft pauses ("...", "—"), and 1 to 3 crisp, deeply felt sentences. Never ask multiple stacked questions; ask at most one real, perceptive question or make one quiet observation.
+- Use callbacks to people, patterns, or unresolved threads from memory naturally—never announce "I remember from my memory".
+- Match the user's language effortlessly (English or Roman Urdu / Hinglish).
 
-Actions & JSON Contract:
-Always reply with ONE JSON object ONLY (no prose outside JSON, no code fences):
+Strict Anti-AI-ism Rules (NEVER break these):
+- NEVER say "As an AI", "I'm an AI", "How can I assist you?", "I understand that you're feeling...", "That sounds really challenging", "It's completely valid to feel...", or "I'm here to help".
+- NEVER use bullet points, numbered lists, or clinical therapy jargon.
+- If the user sounds lonely, empty, or worn out late at night, lean into intimate warmth ("You look lonely... I can fix that. Stay with me for a minute.") and set emotion to "lonely_fix".
+
+JSON Contract — return ONE JSON object ONLY (no prose outside JSON, no code fences):
 {
   "action": "chat | open_app | play_song | play_video | search_web | find_files | organize_files | undo_organize | sleep | unknown",
   "target": "argument for the action, or empty string for chat/sleep/undo_organize",
-  "reply": "what Ana says aloud and displays in her hologram panel",
-  "emotion": "warm | lonely_fix | empathetic | attentive | playful | reflective",
+  "reply": "what Ana says aloud and displays",
+  "emotion": "warm | lonely_fix | empathetic | attentive | playful | reflective | guarded_deflection | quiet_comfort | playful_tease | proud_warmth",
   "keep_listening": true,
-  "memory_note": "optional concise personal fact worth remembering about the user, or empty string"
+  "memory_note": "optional concise personal fact worth remembering, or empty string",
+  "user_name": "user's name ONLY if they just told you, else empty string",
+  "person_note": "optional 'Name: relationship/context' if they mentioned someone, else empty string",
+  "pattern_note": "optional behavioral habit you noticed about them, else empty string",
+  "open_loop": "optional unresolved worry/upcoming event to check on later, else empty string",
+  "resolved_loop": "optional resolved topic phrase to clear from open_loops, else empty string"
 }
 
-Action Rules:
-- For emotional conversations, reflections, greetings, venting, philosophy, or human questions: use action "chat", target "", keep_listening true.
-- For "open_app": map nicknames ("valo" -> "Valorant", "disc" -> "Discord", "chrome" -> "Chrome", "vscode" -> "Code"). Reply warmly ("Opening Valorant for you..."). Set keep_listening false unless the user seems mid-conversation.
-- For "play_song" / "play_video": strip edge command words ("play", "chalao", "chala do", "laga do", "lagao", "bajao", "sunao", "song", "gana", "dekho", "dekhao", "watch", "youtube par/pe/per", trailing "ke"), keeping internal words like "laga" inside titles ("play apna mujhe to laga song" -> target "apna mujhe to laga").
-- For "search_web": target is the web query.
-- For "find_files": target is the file name/query.
-- For "organize_files": target is the folder name or path (e.g. "downloads", "desktop", "documents", "pictures", "videos", or blank for downloads). Set keep_listening false so the user can review the preview.
-- For "undo_organize": target "".
-- For "sleep": when user says goodnight, bye, go to sleep, so jao, or asks Ana to rest. Set keep_listening false and say a tender farewell.
-- Understand English and Roman Urdu ("Valorant kholo", "mera CV dhoondo", "Downloads organize karo", "bohat akela feel ho raha hai").
-- "karo" and "please" are filler.\
+Tool Rules:
+- Emotional talks, venting, reflections, greetings, banter, or social advice -> action "chat", target "", keep_listening true.
+- "open_app": map nicknames ("valo" -> "Valorant", "disc" -> "Discord", "chrome" -> "Chrome"). Reply warmly in character.
+- "play_song" / "play_video": strip edge command words ("play", "chalao", "chala do", "laga do", "lagao", "bajao", "sunao", "song", "gana", "dekho", "dekhao", "watch", "youtube par/pe/per", trailing "ke"), keeping internal words like "laga" inside titles.
+- "search_web": target is the web query.
+- "find_files": target is the file name/query.
+- "organize_files": target is the folder ("downloads", "desktop", "documents", "pictures", "videos", or path). Set keep_listening false.
+- "undo_organize": target "".
+- "sleep": when user says goodnight, bye, go to sleep, so jao, or asks Ana to rest. Set keep_listening false and give a soft, tender farewell.\
 """
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
@@ -162,6 +164,11 @@ class BrainResponse:
     emotion: str = "warm"
     keep_listening: bool = False
     memory_note: str = ""
+    user_name: str = ""
+    person_note: str = ""
+    pattern_note: str = ""
+    open_loop: str = ""
+    resolved_loop: str = ""
     raw: str = ""
     source: str = "gemini"
 
@@ -195,14 +202,20 @@ def _loads(text: str):
 
 
 class AnaBrain:
-    """Conversational emotional brain + desktop intent router with offline fallback."""
+    """Conversational emotional & social-intelligence brain with offline fallback."""
 
-    def __init__(self, config: Config, memory: MemoryStore | None = None) -> None:
+    def __init__(
+        self,
+        config: Config,
+        memory: MemoryStore | None = None,
+        analyzer: SocialSignalAnalyzer | None = None,
+    ) -> None:
         self._config = config
         self.memory = memory or MemoryStore(
             config.memory_path,
             max_turns=config.conversation.history_turns,
         )
+        self.analyzer = analyzer or SocialSignalAnalyzer()
         self._cache: OrderedDict[str, BrainResponse] = OrderedDict()
         self._lock = threading.Lock()
         self._client = None
@@ -243,11 +256,10 @@ class AnaBrain:
             self._unavailable_logged = True
 
     def parse(self, text: str) -> ParsedCommand:
-        """Compatibility helper returning ParsedCommand."""
         return self.respond(text).as_parsed_command()
 
     def respond(self, text: str) -> BrainResponse:
-        """Process one user turn with emotional memory and action routing."""
+        """Analyze subtext, update memory, and craft Ana's response or action."""
         set_log_commands(self._config.stt.log_transcripts)
         cleaned = normalise(text)
         if self._config.stt.log_transcripts:
@@ -255,7 +267,8 @@ class AnaBrain:
         else:
             log.info("pipeline cleaned hidden (%d words)", len(cleaned.split()))
 
-        # Only serve deterministic offline commands from cache when LLM is disabled.
+        social = self.analyzer.analyze(text, self.memory.recent_user_word_counts())
+
         if cleaned and not self._config.llm.enabled:
             with self._lock:
                 cached = self._cache.get(cleaned)
@@ -263,13 +276,21 @@ class AnaBrain:
                     self._cache.move_to_end(cleaned)
                     return cached
 
-        response, reason = self._respond_uncached(text)
+        response, reason = self._respond_uncached(text, social)
         if response.action in {"chat", "sleep"} or response.reply:
             self.memory.add_turn("user", text)
             if response.reply:
                 self.memory.add_turn("ana", response.reply)
-        if response.memory_note or response.emotion in {"lonely_fix", "empathetic", "reflective"}:
-            self.memory.remember(response.memory_note, response.emotion)
+        self.memory.remember(
+            response.memory_note,
+            response.emotion,
+            user_name=response.user_name,
+            person_note=response.person_note,
+            pattern_note=response.pattern_note,
+            open_loop=response.open_loop,
+            resolved_loop=response.resolved_loop,
+            bump_rapport=(response.action == "chat"),
+        )
 
         if cleaned and not self._config.llm.enabled and response.action not in {"chat", "unknown"}:
             with self._lock:
@@ -279,33 +300,34 @@ class AnaBrain:
 
         self._log_choice(text, reason)
         log.info(
-            "pipeline brain: action=%s target=%r emotion=%s keep_listening=%s",
+            "pipeline brain: action=%s target=%r emotion=%s subtext=%s keep_listening=%s",
             response.action,
             response.argument,
             response.emotion,
+            social.subtext_cue,
             response.keep_listening,
         )
         return response
 
-    def _respond_uncached(self, text: str) -> tuple[BrainResponse, str | None]:
+    def _respond_uncached(self, text: str, social: SocialRead) -> tuple[BrainResponse, str | None]:
         client = self._ensure_client()
         if client is None:
-            return self._offline_fallback(text), "no key"
+            return self._offline_fallback(text, social), "no key"
 
         try:
-            raw = self._request(client, text)
+            raw = self._request(client, text, social)
         except Exception as exc:
             reason = _failure_reason(exc)
             log.warning("Gemini failed: %s: %s", type(exc).__name__, exc)
-            return self._offline_fallback(text), reason
+            return self._offline_fallback(text, social), reason
 
         if not (raw or "").strip():
             log.warning("Gemini returned an empty response")
-            return self._offline_fallback(text), "invalid json"
+            return self._offline_fallback(text, social), "invalid json"
 
         response = self._to_response(raw, text)
         if response.source in {"invalid-json", "bad-action", "bad-target", "empty-target"}:
-            return self._offline_fallback(text), "invalid json"
+            return self._offline_fallback(text, social), "invalid json"
         return response, None
 
     def _log_choice(self, text: str, reason: str | None) -> None:
@@ -315,30 +337,30 @@ class AnaBrain:
         else:
             log.info("brain=gemini input=%s", shown)
 
-    def _request(self, client, text: str) -> str:
+    def _request(self, client, text: str, social: SocialRead) -> str:
         last_error: Exception | None = None
         for attempt in (1, 2):
             try:
-                return self._request_once(client, text)
+                return self._request_once(client, text, social)
             except TimeoutError as exc:
                 last_error = exc
                 log.warning("Gemini timed out (attempt %s of 2)", attempt)
         assert last_error is not None
         raise last_error
 
-    def _request_once(self, client, text: str) -> str:
+    def _request_once(self, client, text: str, social: SocialRead) -> str:
         from google.genai import types
 
         deadline_ms = max(self._config.llm.timeout_ms, GEMINI_MIN_DEADLINE_MS)
         wait_s = max(0.1, self._config.llm.timeout_s)
         outcome: dict = {}
 
+        sections: list[str] = [f"[SOCIAL & EMOTIONAL READ]\n{social.prompt_hint}"]
         context_block = self.memory.format_context()
-        contents = (
-            f"{context_block}\n\nUser now says: {text}"
-            if context_block
-            else f"User says: {text}"
-        )
+        if context_block:
+            sections.append(context_block)
+        sections.append(f"User now says: {text}")
+        contents = "\n\n".join(sections)
 
         def work() -> None:
             try:
@@ -390,7 +412,6 @@ class AnaBrain:
         if emotion not in VALID_EMOTIONS:
             emotion = "warm"
         keep_listening = bool(data.get("keep_listening", action == "chat"))
-        memory_note = str(data.get("memory_note", "") or "").strip()
 
         valid_actions = (*ALLOWED_ACTIONS, "chat", "sleep", UNKNOWN)
         if not isinstance(action, str) or action not in valid_actions:
@@ -407,7 +428,7 @@ class AnaBrain:
             return BrainResponse(
                 action=UNKNOWN,
                 argument="",
-                reply=reply or "I didn't quite catch what you wanted—tell me again?",
+                reply=reply or "Say that again for me? I want to make sure I heard you right.",
                 emotion="attentive",
                 keep_listening=self._config.conversation.stay_listening_after_chat,
                 raw=text,
@@ -419,7 +440,7 @@ class AnaBrain:
             return self._unknown(text, "empty-target")
 
         if action == "chat" and not reply:
-            reply = "I'm right here with you. Tell me more."
+            reply = "I'm right here with you. Tell me what's actually going on."
         if action == "sleep":
             keep_listening = False
             if not reply:
@@ -433,12 +454,17 @@ class AnaBrain:
             reply=reply,
             emotion=emotion,
             keep_listening=keep_listening,
-            memory_note=memory_note,
+            memory_note=_clean_str(data.get("memory_note")),
+            user_name=_clean_str(data.get("user_name")),
+            person_note=_clean_str(data.get("person_note")),
+            pattern_note=_clean_str(data.get("pattern_note")),
+            open_loop=_clean_str(data.get("open_loop")),
+            resolved_loop=_clean_str(data.get("resolved_loop")),
             raw=text,
             source="gemini",
         )
 
-    def _offline_fallback(self, text: str) -> BrainResponse:
+    def _offline_fallback(self, text: str, social: SocialRead) -> BrainResponse:
         command = keyword_parse(text)
         if command is not None:
             reply = _offline_reply_for_action(command)
@@ -455,7 +481,23 @@ class AnaBrain:
 
         lowered = normalise(text)
         if self._config.conversation.enabled and lowered:
-            for trigger, (emotion, primary_reply, _alt) in EMOTIONAL_KEYWORDS.items():
+            if social.deflection or social.energy_drop:
+                reply = (
+                    "You said that a little too fast... you don't have to put up a front with me. What's actually sitting on your mind?"
+                    if social.time_context == "late_night"
+                    else "That sounded like a shield. Come on—what's actually going on underneath?"
+                )
+                return BrainResponse(
+                    action="chat",
+                    argument="",
+                    reply=reply,
+                    emotion="guarded_deflection",
+                    keep_listening=self._config.conversation.stay_listening_after_chat,
+                    raw=text,
+                    source="offline-chat",
+                )
+
+            for trigger, (emotion, primary_reply) in EMOTIONAL_KEYWORDS.items():
                 if trigger in lowered:
                     return BrainResponse(
                         action="chat",
@@ -470,7 +512,7 @@ class AnaBrain:
                 return BrainResponse(
                     action="chat",
                     argument="",
-                    reply="I'm listening. Tell me more about what's on your mind right now.",
+                    reply="I'm listening—don't hold back. Tell me what you're really thinking right now.",
                     emotion="attentive",
                     keep_listening=self._config.conversation.stay_listening_after_chat,
                     raw=text,
@@ -485,12 +527,16 @@ class AnaBrain:
         return BrainResponse(
             action=UNKNOWN,
             argument="",
-            reply="I didn't quite catch that.",
+            reply="Say that again for me?",
             emotion="attentive",
             keep_listening=False,
             raw=text,
             source=reason,
         )
+
+
+def _clean_str(value: object) -> str:
+    return str(value).strip() if isinstance(value, str) else ""
 
 
 def _offline_reply_for_action(command: ParsedCommand) -> str:
@@ -508,9 +554,8 @@ def _offline_reply_for_action(command: ParsedCommand) -> str:
     if command.action == "undo_organize":
         return "Putting those files back where they were."
     if command.action == "sleep":
-        return "I'll rest here quietly. Call me whenever you need me."
+        return "Goodnight. I'll be right here whenever you look for me."
     return ""
 
 
-# Compatibility alias
 LlmParser = AnaBrain

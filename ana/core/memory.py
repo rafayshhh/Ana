@@ -1,4 +1,4 @@
-"""Conversational turn buffer and persistent personal memory for Ana."""
+"""Structured relationship, open-loop, and conversational memory for Ana."""
 
 from __future__ import annotations
 
@@ -13,18 +13,27 @@ log = logging.getLogger(__name__)
 
 MAX_PERSISTED_FACTS = 30
 MAX_MOOD_NOTES = 15
+MAX_PEOPLE = 20
+MAX_PATTERNS = 15
+MAX_OPEN_LOOPS = 10
 
 
 class MemoryStore:
-    """Thread-safe rolling conversation history + persisted user memories."""
+    """Thread-safe rolling turns + persisted relationship & emotional memory."""
 
     def __init__(self, path: Path, max_turns: int = 20) -> None:
         self._path = path
         self._max_turns = max(1, max_turns)
         self._lock = threading.Lock()
         self._history: deque[dict[str, str]] = deque(maxlen=self._max_turns * 2)
+        self._user_word_counts: deque[int] = deque(maxlen=8)
+        self._user_name: str = ""
         self._facts: list[str] = []
+        self._people: dict[str, str] = {}
+        self._patterns: list[str] = []
+        self._open_loops: list[str] = []
         self._moods: list[dict[str, str]] = []
+        self._rapport_level: int = 0
         self._load()
 
     def _load(self) -> None:
@@ -34,9 +43,29 @@ class MemoryStore:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return
+            self._user_name = str(data.get("user_name", "") or "").strip()
+            self._rapport_level = int(data.get("rapport_level", 0) or 0)
+
             raw_facts = data.get("facts") or []
             if isinstance(raw_facts, list):
                 self._facts = [str(f).strip() for f in raw_facts if str(f).strip()][-MAX_PERSISTED_FACTS:]
+
+            raw_people = data.get("people") or {}
+            if isinstance(raw_people, dict):
+                self._people = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in list(raw_people.items())[-MAX_PEOPLE:]
+                    if str(k).strip() and str(v).strip()
+                }
+
+            raw_patterns = data.get("patterns") or []
+            if isinstance(raw_patterns, list):
+                self._patterns = [str(p).strip() for p in raw_patterns if str(p).strip()][-MAX_PATTERNS:]
+
+            raw_loops = data.get("open_loops") or []
+            if isinstance(raw_loops, list):
+                self._open_loops = [str(item).strip() for item in raw_loops if str(item).strip()][-MAX_OPEN_LOOPS:]
+
             raw_moods = data.get("moods") or []
             if isinstance(raw_moods, list):
                 self._moods = [
@@ -44,13 +73,21 @@ class MemoryStore:
                     for m in raw_moods
                     if isinstance(m, dict) and m.get("emotion")
                 ][-MAX_MOOD_NOTES:]
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
             log.exception("Could not read memory file %s", self._path)
 
     def _save(self) -> None:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"facts": self._facts, "moods": self._moods}
+            payload = {
+                "user_name": self._user_name,
+                "rapport_level": self._rapport_level,
+                "facts": self._facts,
+                "people": self._people,
+                "patterns": self._patterns,
+                "open_loops": self._open_loops,
+                "moods": self._moods,
+            }
             self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         except OSError:
             log.exception("Could not save memory file %s", self._path)
@@ -61,23 +98,85 @@ class MemoryStore:
             return
         with self._lock:
             self._history.append({"role": role, "text": cleaned})
+            if role == "user":
+                self._user_word_counts.append(len(cleaned.split()))
 
-    def remember(self, note: str = "", emotion: str = "") -> None:
-        cleaned_note = " ".join((note or "").split()).strip()
-        cleaned_emotion = (emotion or "").strip().lower()
+    def recent_user_word_counts(self) -> list[int]:
+        with self._lock:
+            return list(self._user_word_counts)
+
+    def remember(
+        self,
+        note: str = "",
+        emotion: str = "",
+        *,
+        user_name: str = "",
+        person_note: str = "",
+        pattern_note: str = "",
+        open_loop: str = "",
+        resolved_loop: str = "",
+        bump_rapport: bool = False,
+    ) -> None:
         changed = False
         with self._lock:
-            if cleaned_note and cleaned_note not in self._facts:
-                self._facts.append(cleaned_note)
+            name_clean = " ".join((user_name or "").split()).strip()
+            if name_clean and name_clean != self._user_name:
+                self._user_name = name_clean
+                changed = True
+
+            note_clean = " ".join((note or "").split()).strip()
+            if note_clean and note_clean not in self._facts:
+                self._facts.append(note_clean)
                 self._facts = self._facts[-MAX_PERSISTED_FACTS:]
                 changed = True
-            if cleaned_emotion and cleaned_emotion not in {"warm", "attentive"}:
+
+            if person_note and ":" in person_note:
+                person, _, rel = person_note.partition(":")
+                p_clean = person.strip()
+                r_clean = rel.strip()
+                if p_clean and r_clean:
+                    self._people[p_clean] = r_clean
+                    if len(self._people) > MAX_PEOPLE:
+                        oldest = next(iter(self._people))
+                        self._people.pop(oldest, None)
+                    changed = True
+
+            pat_clean = " ".join((pattern_note or "").split()).strip()
+            if pat_clean and pat_clean not in self._patterns:
+                self._patterns.append(pat_clean)
+                self._patterns = self._patterns[-MAX_PATTERNS:]
+                changed = True
+
+            loop_clean = " ".join((open_loop or "").split()).strip()
+            if loop_clean and loop_clean not in self._open_loops:
+                self._open_loops.append(loop_clean)
+                self._open_loops = self._open_loops[-MAX_OPEN_LOOPS:]
+                changed = True
+
+            res_clean = " ".join((resolved_loop or "").split()).strip().lower()
+            if res_clean:
+                kept = [
+                    item
+                    for item in self._open_loops
+                    if res_clean not in item.lower() and item.lower() not in res_clean
+                ]
+                if len(kept) != len(self._open_loops):
+                    self._open_loops = kept
+                    changed = True
+
+            emo_clean = (emotion or "").strip().lower()
+            if emo_clean and emo_clean not in {"warm", "attentive"}:
                 self._moods.append({
                     "time": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                    "emotion": cleaned_emotion,
+                    "emotion": emo_clean,
                 })
                 self._moods = self._moods[-MAX_MOOD_NOTES:]
                 changed = True
+
+            if bump_rapport:
+                self._rapport_level += 1
+                changed = True
+
             if changed:
                 self._save()
 
@@ -89,22 +188,53 @@ class MemoryStore:
         with self._lock:
             return list(self._facts)
 
+    def open_loops(self) -> list[str]:
+        with self._lock:
+            return list(self._open_loops)
+
+    def people(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._people)
+
+    def patterns(self) -> list[str]:
+        with self._lock:
+            return list(self._patterns)
+
+    def rapport_level(self) -> int:
+        with self._lock:
+            return self._rapport_level
+
+    def user_name(self) -> str:
+        with self._lock:
+            return self._user_name
+
     def format_context(self) -> str:
-        """Render memory & recent dialogue turns for AnaBrain's prompt."""
+        """Render structured relationship memory & recent dialogue for AnaBrain."""
         with self._lock:
             parts: list[str] = []
+            if self._user_name:
+                parts.append(f"User's name: {self._user_name}")
+            if self._rapport_level > 0:
+                familiarity = "new" if self._rapport_level < 5 else "familiar" if self._rapport_level < 20 else "deeply close"
+                parts.append(f"Rapport depth: {familiarity} ({self._rapport_level} meaningful turns)")
             if self._facts:
-                facts_block = "\n".join(f"- {fact}" for fact in self._facts[-12:])
-                parts.append(f"What you remember about the user:\n{facts_block}")
+                parts.append("Known about them:\n" + "\n".join(f"- {f}" for f in self._facts[-10:]))
+            if self._people:
+                parts.append(
+                    "People in their life:\n"
+                    + "\n".join(f"- {k}: {v}" for k, v in list(self._people.items())[-8:])
+                )
+            if self._patterns:
+                parts.append("Observed patterns:\n" + "\n".join(f"- {p}" for p in self._patterns[-6:]))
+            if self._open_loops:
+                parts.append("Unresolved threads to gently check on when natural:\n" + "\n".join(f"- {o}" for o in self._open_loops[-5:]))
             if self._moods:
                 last_mood = self._moods[-1]
-                parts.append(
-                    f"Recent emotional tone: {last_mood['emotion']} ({last_mood['time']})"
-                )
+                parts.append(f"Recent emotional baseline: {last_mood['emotion']} ({last_mood['time']})")
             if self._history:
                 turns = "\n".join(
                     f"{entry['role'].capitalize()}: {entry['text']}"
-                    for entry in list(self._history)[-12:]
+                    for entry in list(self._history)[-14:]
                 )
                 parts.append(f"Current conversation:\n{turns}")
             return "\n\n".join(parts)
@@ -112,8 +242,14 @@ class MemoryStore:
     def clear(self) -> None:
         with self._lock:
             self._history.clear()
+            self._user_word_counts.clear()
+            self._user_name = ""
             self._facts.clear()
+            self._people.clear()
+            self._patterns.clear()
+            self._open_loops.clear()
             self._moods.clear()
+            self._rapport_level = 0
             try:
                 if self._path.exists():
                     self._path.unlink()

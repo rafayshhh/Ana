@@ -37,6 +37,10 @@ POSE_NAMES = ("idle", "lonely_lean", "listening", "reaching", "warm_smile")
 EMOTION_TO_POSE: dict[str, str] = {
     "lonely_fix": "reaching",
     "empathetic": "lonely_lean",
+    "quiet_comfort": "lonely_lean",
+    "guarded_deflection": "listening",
+    "playful_tease": "warm_smile",
+    "proud_warmth": "warm_smile",
     "warm": "warm_smile",
     "playful": "warm_smile",
     "attentive": "listening",
@@ -132,9 +136,12 @@ class HologramRenderer(QWidget):
             self._mood = HologramMood.LONELY_FIX
             self._target_scale = 1.12
             self._trigger_glitch(16)
-        elif emotion in {"warm", "playful"}:
+        elif emotion in {"warm", "playful", "playful_tease", "proud_warmth"}:
             self._mood = HologramMood.HAPPY
             self._target_scale = 1.04
+        elif emotion in {"quiet_comfort", "empathetic"}:
+            self._mood = HologramMood.SPEAKING
+            self._target_scale = 1.08
         self._switch_pose(pose)
 
     def set_speaking(self, speaking: bool) -> None:

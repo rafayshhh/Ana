@@ -7,6 +7,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from ana.actions import find_files, open_app, organize_files
 from ana.actions.base import ActionContext
+from ana.audio.voice_out import clean_for_speech
 from ana.core.brain import AnaBrain
 from ana.core.config import (
     AudioSettings,
@@ -27,6 +29,7 @@ from ana.core.config import (
     VoiceSettings,
     load_config,
 )
+from ana.core.eq import SocialSignalAnalyzer
 from ana.core.memory import MemoryStore
 from ana.core.parser import UNKNOWN
 from ana.voice.cloud_stt import GroqTranscriber
@@ -134,6 +137,47 @@ class BrainAndMemoryTests(unittest.TestCase):
             brain = AnaBrain(cfg)
             resp = brain._to_response('{"action":"delete_all","target":"*"}', "delete everything")
             self.assertEqual(resp.action, UNKNOWN)
+
+    def test_social_analyzer_and_structured_memory(self) -> None:
+        analyzer = SocialSignalAnalyzer()
+        late = datetime(2026, 11, 30, 1, 30)
+        read = analyzer.analyze("I'm fine", recent_word_counts=[14, 18, 12], now=late)
+        self.assertTrue(read.deflection)
+        self.assertTrue(read.energy_drop)
+        self.assertEqual(read.time_context, "late_night")
+        self.assertEqual(read.subtext_cue, "guarded")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem_path = Path(tmp) / "ana_memory.json"
+            mem = MemoryStore(mem_path, max_turns=6)
+            mem.remember(
+                "builds desktop apps",
+                "guarded_deflection",
+                user_name="Rafay",
+                person_note="Ali: close friend",
+                pattern_note="says I'm fine when stressed",
+                open_loop="Friday presentation",
+                bump_rapport=True,
+            )
+            reloaded = MemoryStore(mem_path, max_turns=6)
+            self.assertEqual(reloaded.user_name(), "Rafay")
+            self.assertEqual(reloaded.people(), {"Ali": "close friend"})
+            self.assertEqual(reloaded.patterns(), ["says I'm fine when stressed"])
+            self.assertEqual(reloaded.open_loops(), ["Friday presentation"])
+            self.assertEqual(reloaded.rapport_level(), 1)
+
+            reloaded.remember(resolved_loop="Friday presentation")
+            self.assertEqual(reloaded.open_loops(), [])
+
+    def test_offline_deflection_and_clean_for_speech(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(root=Path(tmp), llm=LlmSettings(enabled=False))
+            brain = AnaBrain(cfg)
+            resp = brain.respond("nothing much, I'm fine")
+            self.assertEqual(resp.action, "chat")
+            self.assertEqual(resp.emotion, "guarded_deflection")
+            self.assertTrue(resp.keep_listening)
+            self.assertEqual(clean_for_speech("Hey *you*... stay **here**."), "Hey you... stay here.")
 
 
 class OrganizeAndActionTests(unittest.TestCase):

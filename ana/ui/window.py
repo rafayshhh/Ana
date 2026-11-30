@@ -81,13 +81,13 @@ class AnaWindow(QWidget):
             self._sync_satellites()
             self._input.open()
             if self._dialogue.isVisible():
-                self._dialogue.set_status("LISTENING")
+                self._dialogue.set_status("listening")
         else:
             self._input.close_input()
             if state is State.WORKING and self._dialogue.isVisible():
-                self._dialogue.set_status("THINKING")
+                self._dialogue.set_status("...")
             elif state is State.SPEAKING and self._dialogue.isVisible():
-                self._dialogue.set_status("SPEAKING")
+                self._dialogue.set_status("with you")
             elif state is State.SLEEPING:
                 self._hologram.set_speaking(False)
                 self._dialogue.hide()

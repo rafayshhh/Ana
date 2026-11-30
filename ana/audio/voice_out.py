@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,11 +30,23 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win3
 EMOTION_CUES: dict[str, str] = {
     "lonely_fix": "Speak softly, tenderly, intimately, with quiet concern and warmth",
     "empathetic": "Speak gently, calmly, with deep empathy and unhurried reassurance",
+    "quiet_comfort": "Speak very softly and slowly, like sitting close in a quiet room",
+    "guarded_deflection": "Speak with gentle knowing warmth and a soft, perceptive half-smile",
+    "playful_tease": "Speak lightly, affectionately, with subtle wit and a warm smile",
+    "proud_warmth": "Speak warmly and brightly, genuinely proud and affectionate",
     "warm": "Speak warmly, softly, and naturally, like a close companion",
     "attentive": "Speak softly and curiously, listening closely",
     "playful": "Speak lightly, affectionately, with a gentle smile in your voice",
     "reflective": "Speak quietly, thoughtfully, with soft poetic calm",
 }
+
+_MARKDOWN_EMPHASIS = re.compile(r"[*_`~]+")
+
+
+def clean_for_speech(text: str) -> str:
+    """Strip markdown formatting so TTS never speaks literal punctuation."""
+    stripped = _MARKDOWN_EMPHASIS.sub("", text or "")
+    return " ".join(stripped.split()).strip()
 
 
 class _SynthJob(QRunnable):
@@ -88,7 +101,7 @@ class VoiceResponder(QObject):
 
     def speak(self, text: str, emotion: str = "warm") -> bool:
         """Synthesize and play `text`. Returns False if TTS is off or empty."""
-        cleaned = " ".join((text or "").split()).strip()
+        cleaned = clean_for_speech(text)
         if not cleaned or not self.enabled or self._shutting_down:
             return False
 
