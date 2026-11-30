@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -49,7 +50,25 @@ def run(argument: str, ctx: ActionContext) -> ActionResult:
 
     key = _resolve_name(name, ctx)
     if key is None:
-        return ActionResult.failure(f'No "{name}" in app_paths in config.json')
+        direct_cmd = shutil.which(name) or shutil.which(f"{name}.exe")
+        if direct_cmd:
+            log.info("Launching %s from PATH: %s", name, direct_cmd)
+            try:
+                subprocess.Popen([direct_cmd])
+                return ActionResult.success(f"Opening {name.title()}")
+            except OSError as exc:
+                return ActionResult.failure(f"Could not launch {name.title()}: {exc}")
+
+        shortcut = _find_start_menu_shortcut(name)
+        if shortcut is not None and hasattr(os, "startfile"):
+            log.info("Launching Start Menu shortcut for %s: %s", name, shortcut)
+            try:
+                os.startfile(str(shortcut))
+                return ActionResult.success(f"Opening {shortcut.stem}")
+            except OSError as exc:
+                return ActionResult.failure(f"Could not launch {name.title()}: {exc}")
+
+        return ActionResult.failure(f'Could not find "{name}" in app_paths, PATH, or Start Menu.')
 
     command = _as_command(ctx.config.app_paths[key])
     if not command:
@@ -76,3 +95,24 @@ def run(argument: str, ctx: ActionContext) -> ActionResult:
         log.exception("Failed to launch %s: %s", key, command)
         return ActionResult.failure(f"Could not launch {key.title()}: {exc}")
     return ActionResult.success(f"Opening {key.title()}")
+
+
+def _find_start_menu_shortcut(name: str) -> Path | None:
+    roots = [
+        Path(expand(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs")),
+        Path(expand(r"%ProgramData%\Microsoft\Windows\Start Menu\Programs")),
+    ]
+    candidates: list[Path] = []
+    for root in roots:
+        if root.is_dir():
+            candidates.extend(root.rglob("*.lnk"))
+    if not candidates:
+        return None
+    names = {c.stem.lower(): c for c in candidates}
+    if name in names:
+        return names[name]
+    if len(name) >= MIN_FUZZY_NAME_LEN:
+        match = process.extractOne(name, list(names))
+        if match and match[1] >= NAME_MATCH_THRESHOLD:
+            return names[match[0]]
+    return None

@@ -9,8 +9,9 @@ from datetime import datetime
 from dotenv import load_dotenv
 from PyQt6.QtCore import QLockFile, QObject, QTimer, pyqtSignal
 from PyQt6.QtGui import QIcon
-from PyQt6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
+from ana.actions.delete_file import DeletePlan, send_to_recycle_bin
 from ana.actions.organize_files import MovePlan
 from ana.actions.play_song import update_yt_dlp
 from ana.audio.sounds import SoundPlayer
@@ -261,6 +262,21 @@ def run(autostart: bool = False) -> int:
                 results.show_results(act.message, act.files, window.frameGeometry())
             if isinstance(act.plan, MovePlan):
                 organize_preview.show_plan(act.plan, window.frameGeometry())
+            elif isinstance(act.plan, DeletePlan):
+                choice = QMessageBox.question(
+                    window,
+                    "Confirm Delete",
+                    f"Move this file to the Recycle Bin?\n\n{act.plan.target}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if choice == QMessageBox.StandardButton.Yes:
+                    if send_to_recycle_bin(act.plan.target):
+                        window.say(f"Moved {act.plan.target.name} to Recycle Bin.")
+                    else:
+                        window.say(f"Could not delete {act.plan.target.name}.")
+                else:
+                    window.say("Delete cancelled. File kept.")
             display_text = resp.reply if resp.reply and act.ok else (act.message or resp.reply)
         else:
             display_text = resp.reply

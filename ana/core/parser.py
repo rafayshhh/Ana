@@ -17,6 +17,11 @@ log = logging.getLogger(__name__)
 PHRASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("undo_organize", ("undo organize", "undo file organization", "undo last organize", "revert organize")),
     ("organize_files", ("organize files in", "organize the", "organize my", "organize folder", "organize", "sort files in", "sort my", "clean up")),
+    ("train_situations", ("train yourself on", "train on reddit", "learn about relationships", "study breakups")),
+    ("delete_file", ("delete file", "delete the file", "remove file", "trash file", "delete")),
+    ("rename_file", ("rename file", "rename the file", "rename")),
+    ("read_file", ("read file", "read the file", "show contents of", "read")),
+    ("browser_open", ("open website", "go to", "browse to", "visit")),
     ("find_files", ("find file", "find files", "find the file", "locate file", "locate")),
     ("open_app", ("open", "launch", "start", "run")),
     ("search_web", ("search the web for", "search for", "search", "google", "look up")),
@@ -71,9 +76,14 @@ ALLOWED_ACTIONS: tuple[str, ...] = (
     "play_song",
     "play_video",
     "search_web",
+    "browser_open",
     "find_files",
+    "read_file",
+    "rename_file",
+    "delete_file",
     "organize_files",
     "undo_organize",
+    "train_situations",
 )
 
 

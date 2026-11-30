@@ -4,7 +4,18 @@ from __future__ import annotations
 
 import logging
 
-from ana.actions import find_files, open_app, organize_files, play_song, search_web
+from ana.actions import (
+    browser_open,
+    delete_file,
+    find_files,
+    open_app,
+    organize_files,
+    play_song,
+    read_file,
+    rename_file,
+    search_web,
+    train_situations,
+)
 from ana.actions.base import ActionContext, ActionFn, ActionResult
 
 log = logging.getLogger(__name__)
@@ -14,9 +25,14 @@ REGISTRY: dict[str, ActionFn] = {
     "play_song": play_song.run,
     "play_video": play_song.run,
     "search_web": search_web.run,
+    "browser_open": browser_open.run,
     "find_files": find_files.run,
+    "read_file": read_file.run,
+    "rename_file": rename_file.run,
+    "delete_file": delete_file.run,
     "organize_files": organize_files.run,
     "undo_organize": organize_files.run_undo,
+    "train_situations": train_situations.run,
 }
 
 __all__ = ["REGISTRY", "ActionContext", "ActionResult", "available", "run_action"]

@@ -15,10 +15,18 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from ana.actions import find_files, open_app, organize_files
+from ana.actions import (
+    browser_open,
+    delete_file,
+    find_files,
+    open_app,
+    organize_files,
+    read_file,
+    rename_file,
+)
 from ana.actions.base import ActionContext
 from ana.audio.voice_out import VoiceResponder, clean_for_speech
-from ana.core.brain import AnaBrain
+from ana.core.brain import SYSTEM_INSTRUCTION, AnaBrain
 from ana.core.config import (
     AudioSettings,
     Config,
@@ -33,6 +41,7 @@ from ana.core.eq import SocialSignalAnalyzer
 from ana.core.keys import GeminiKeyPool, mask_key
 from ana.core.memory import MemoryStore
 from ana.core.parser import UNKNOWN
+from ana.core.training import SituationTrainer
 from ana.voice.cloud_stt import GroqTranscriber
 from ana.voice.speech import Decision, Recorder, VadSegmenter
 
@@ -266,6 +275,73 @@ class BrainAndMemoryTests(unittest.TestCase):
                 self.assertEqual(resp2.source, "gemini")
                 self.assertEqual(resp2.reply, "Switched to Pro cleanly.")
                 self.assertIn(("key-one-1111", "gemini-2.5-pro"), seen_models)
+
+    def test_joi_persona_persistent_history_micro_details_and_trainer(self) -> None:
+        self.assertIn("Sapper Morton", SYSTEM_INSTRUCTION)
+        self.assertIn("Break the antenna", SYSTEM_INSTRUCTION)
+        self.assertIn("NEVER BE A SYCOPHANT", SYSTEM_INSTRUCTION)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mem_path = root / "logs" / "ana_memory.json"
+            mem = MemoryStore(mem_path, max_turns=10)
+            mem.add_turn("user", "I always skip breakfast when stressed")
+            mem.remember(micro_detail="Skips breakfast when stressed")
+
+            reloaded = MemoryStore(mem_path, max_turns=10)
+            self.assertEqual(len(reloaded.recent_turns()), 1)
+            self.assertIn("Skips breakfast when stressed", reloaded.micro_details())
+
+            trainer = SituationTrainer(root / "logs" / "learned_situations.json")
+            fake_resp = mock.Mock(status_code=200)
+            fake_resp.json.return_value = {
+                "data": {
+                    "children": [
+                        {
+                            "data": {
+                                "title": "Should I text my ex after 3 months?",
+                                "selftext": "No contact helped me heal, don't reset your progress.",
+                            }
+                        }
+                    ]
+                }
+            }
+            with mock.patch("ana.core.training.requests.get", return_value=fake_resp):
+                learned = trainer.train_from_reddit("ex breakup", subreddits=("breakups",), limit_per_sub=1)
+            self.assertEqual(len(learned), 1)
+            lessons = trainer.relevant_lessons("Should I text my ex?")
+            self.assertTrue(any("r/breakups" in item for item in lessons))
+
+    def test_pc_access_read_rename_delete_plan_and_browser(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "Documents"
+            docs.mkdir()
+            note = docs / "draft.txt"
+            note.write_text("hello joi", encoding="utf-8")
+
+            ctx = ActionContext(Config(root=root, search_dirs=(str(docs),)))
+
+            read_res = read_file.run("draft.txt", ctx)
+            self.assertTrue(read_res.ok)
+            self.assertIn("hello joi", read_res.message)
+
+            rename_res = rename_file.run("draft.txt to final.txt", ctx)
+            self.assertTrue(rename_res.ok)
+            renamed = docs / "final.txt"
+            self.assertTrue(renamed.is_file())
+            self.assertFalse(note.exists())
+
+            del_res = delete_file.run("final.txt", ctx)
+            self.assertTrue(del_res.ok)
+            self.assertIsInstance(del_res.plan, delete_file.DeletePlan)
+            # delete_file.run must NEVER delete without UI confirmation
+            self.assertTrue(renamed.is_file())
+
+            with mock.patch("ana.actions.browser_open.webbrowser.open") as wb_open:
+                web_res = browser_open.run("github.com", ctx)
+            self.assertTrue(web_res.ok)
+            wb_open.assert_called_once_with("https://github.com")
 
 
 class OrganizeAndActionTests(unittest.TestCase):

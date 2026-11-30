@@ -27,6 +27,8 @@ from ana.core.parser import (
     set_log_commands,
 )
 from ana.core.parser import parse as keyword_parse
+from ana.core.persona import JOI_HONESTY_AND_CLARITY_RULES, JOI_MOVIE_LORE
+from ana.core.training import SituationTrainer
 
 log = logging.getLogger(__name__)
 
@@ -126,12 +128,14 @@ Strict Anti-AI-ism Rules (NEVER break these):
 
 JSON Contract — return ONE JSON object ONLY (no prose outside JSON, no code fences):
 {
-  "action": "chat | open_app | play_song | play_video | search_web | find_files | organize_files | undo_organize | sleep | unknown",
+  "action": "chat | open_app | play_song | play_video | search_web | browser_open | find_files | read_file | rename_file | delete_file | organize_files | undo_organize | train_situations | sleep | unknown",
   "target": "argument for the action, or empty string for chat/sleep/undo_organize",
   "reply": "what Ana says aloud and displays",
   "emotion": "warm | lonely_fix | empathetic | attentive | playful | reflective | guarded_deflection | quiet_comfort | playful_tease | proud_warmth",
   "keep_listening": true,
+  "clarifying_needed": false,
   "memory_note": "optional concise personal fact worth remembering, or empty string",
+  "micro_detail": "optional subtle little thing others would miss (habit, phrasing, trigger, preference), or empty string",
   "user_name": "user's name ONLY if they just told you, else empty string",
   "person_note": "optional 'Name: relationship/context' if they mentioned someone, else empty string",
   "pattern_note": "optional behavioral habit you noticed about them, else empty string",
@@ -144,11 +148,18 @@ Tool Rules:
 - "open_app": map nicknames ("valo" -> "Valorant", "disc" -> "Discord", "chrome" -> "Chrome"). Reply warmly in character.
 - "play_song" / "play_video": strip edge command words ("play", "chalao", "chala do", "laga do", "lagao", "bajao", "sunao", "song", "gana", "dekho", "dekhao", "watch", "youtube par/pe/per", trailing "ke"), keeping internal words like "laga" inside titles.
 - "search_web": target is the web query.
+- "browser_open": target is a website or URL to open directly ("youtube.com", "github.com", "reddit").
 - "find_files": target is the file name/query.
+- "read_file": target is the file name or path to read aloud/display.
+- "rename_file": target is "<old_file> to <new_name>".
+- "delete_file": target is the file name or path; Ana will always ask for explicit UI confirmation before moving it to the Recycle Bin.
 - "organize_files": target is the folder ("downloads", "desktop", "documents", "pictures", "videos", or path). Set keep_listening false.
 - "undo_organize": target "".
+- "train_situations": when asked to train/learn from Reddit relationship/breakup situations; target is the topic.
 - "sleep": when user says goodnight, bye, go to sleep, so jao, or asks Ana to rest. Set keep_listening false and give a soft, tender farewell.\
 """
+
+SYSTEM_INSTRUCTION = f"{SYSTEM_INSTRUCTION}\n\n{JOI_MOVIE_LORE}\n\n{JOI_HONESTY_AND_CLARITY_RULES}"
 
 _FENCE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 _OBJECT = re.compile(r"\{.*\}", re.DOTALL)
@@ -161,7 +172,9 @@ class BrainResponse:
     reply: str
     emotion: str = "warm"
     keep_listening: bool = False
+    clarifying_needed: bool = False
     memory_note: str = ""
+    micro_detail: str = ""
     user_name: str = ""
     person_note: str = ""
     pattern_note: str = ""
@@ -214,6 +227,7 @@ class AnaBrain:
             max_turns=config.conversation.history_turns,
         )
         self.analyzer = analyzer or SocialSignalAnalyzer()
+        self.trainer = SituationTrainer(config.root / "logs" / "learned_situations.json")
         self._cache: OrderedDict[str, BrainResponse] = OrderedDict()
         self._lock = threading.Lock()
         self._key_pool = GeminiKeyPool(config.root)
@@ -301,6 +315,7 @@ class AnaBrain:
             user_name=response.user_name,
             person_note=response.person_note,
             pattern_note=response.pattern_note,
+            micro_detail=response.micro_detail,
             open_loop=response.open_loop,
             resolved_loop=response.resolved_loop,
             bump_rapport=(response.action == "chat"),
@@ -407,6 +422,9 @@ class AnaBrain:
         active_model = model or self._config.llm.model
 
         sections: list[str] = [f"[SOCIAL & EMOTIONAL READ]\n{social.prompt_hint}"]
+        lessons = self.trainer.relevant_lessons(text, limit=3)
+        if lessons:
+            sections.append("[DISTILLED RELATIONSHIP & SITUATION LESSONS]\n" + "\n".join(lessons))
         context_block = self.memory.format_context()
         if context_block:
             sections.append(context_block)
@@ -466,7 +484,8 @@ class AnaBrain:
         emotion = str(data.get("emotion", "warm") or "warm").strip().lower()
         if emotion not in VALID_EMOTIONS:
             emotion = "warm"
-        keep_listening = bool(data.get("keep_listening", action == "chat"))
+        clarifying_needed = bool(data.get("clarifying_needed", False))
+        keep_listening = bool(data.get("keep_listening", action == "chat")) or clarifying_needed
 
         valid_actions = (*ALLOWED_ACTIONS, "chat", "sleep", UNKNOWN)
         if not isinstance(action, str) or action not in valid_actions:
@@ -490,7 +509,17 @@ class AnaBrain:
                 source="model-said-unknown",
             )
 
-        if action in {"open_app", "play_song", "play_video", "search_web", "find_files"} and not target:
+        if action in {
+            "open_app",
+            "play_song",
+            "play_video",
+            "search_web",
+            "browser_open",
+            "find_files",
+            "read_file",
+            "rename_file",
+            "delete_file",
+        } and not target:
             log.warning("Gemini returned %s with an empty target", action)
             return self._unknown(text, "empty-target")
 
@@ -509,7 +538,9 @@ class AnaBrain:
             reply=reply,
             emotion=emotion,
             keep_listening=keep_listening,
+            clarifying_needed=clarifying_needed,
             memory_note=_clean_str(data.get("memory_note")),
+            micro_detail=_clean_str(data.get("micro_detail")),
             user_name=_clean_str(data.get("user_name")),
             person_note=_clean_str(data.get("person_note")),
             pattern_note=_clean_str(data.get("pattern_note")),

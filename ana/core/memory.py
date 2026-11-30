@@ -12,6 +12,7 @@ from pathlib import Path
 log = logging.getLogger(__name__)
 
 MAX_PERSISTED_FACTS = 30
+MAX_MICRO_DETAILS = 25
 MAX_MOOD_NOTES = 15
 MAX_PEOPLE = 20
 MAX_PATTERNS = 15
@@ -29,6 +30,7 @@ class MemoryStore:
         self._user_word_counts: deque[int] = deque(maxlen=8)
         self._user_name: str = ""
         self._facts: list[str] = []
+        self._micro_details: list[str] = []
         self._people: dict[str, str] = {}
         self._patterns: list[str] = []
         self._open_loops: list[str] = []
@@ -49,6 +51,20 @@ class MemoryStore:
             raw_facts = data.get("facts") or []
             if isinstance(raw_facts, list):
                 self._facts = [str(f).strip() for f in raw_facts if str(f).strip()][-MAX_PERSISTED_FACTS:]
+
+            raw_micro = data.get("micro_details") or []
+            if isinstance(raw_micro, list):
+                self._micro_details = [str(m).strip() for m in raw_micro if str(m).strip()][-MAX_MICRO_DETAILS:]
+
+            raw_history = data.get("history") or []
+            if isinstance(raw_history, list):
+                for entry in raw_history[-(self._max_turns * 2) :]:
+                    if isinstance(entry, dict) and entry.get("role") and entry.get("text"):
+                        role = str(entry["role"]).strip()
+                        txt = str(entry["text"]).strip()
+                        self._history.append({"role": role, "text": txt})
+                        if role == "user":
+                            self._user_word_counts.append(len(txt.split()))
 
             raw_people = data.get("people") or {}
             if isinstance(raw_people, dict):
@@ -83,10 +99,12 @@ class MemoryStore:
                 "user_name": self._user_name,
                 "rapport_level": self._rapport_level,
                 "facts": self._facts,
+                "micro_details": self._micro_details,
                 "people": self._people,
                 "patterns": self._patterns,
                 "open_loops": self._open_loops,
                 "moods": self._moods,
+                "history": list(self._history),
             }
             self._path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         except OSError:
@@ -100,6 +118,7 @@ class MemoryStore:
             self._history.append({"role": role, "text": cleaned})
             if role == "user":
                 self._user_word_counts.append(len(cleaned.split()))
+            self._save()
 
     def recent_user_word_counts(self) -> list[int]:
         with self._lock:
@@ -113,6 +132,7 @@ class MemoryStore:
         user_name: str = "",
         person_note: str = "",
         pattern_note: str = "",
+        micro_detail: str = "",
         open_loop: str = "",
         resolved_loop: str = "",
         bump_rapport: bool = False,
@@ -145,6 +165,12 @@ class MemoryStore:
             if pat_clean and pat_clean not in self._patterns:
                 self._patterns.append(pat_clean)
                 self._patterns = self._patterns[-MAX_PATTERNS:]
+                changed = True
+
+            micro_clean = " ".join((micro_detail or "").split()).strip()
+            if micro_clean and micro_clean not in self._micro_details:
+                self._micro_details.append(micro_clean)
+                self._micro_details = self._micro_details[-MAX_MICRO_DETAILS:]
                 changed = True
 
             loop_clean = " ".join((open_loop or "").split()).strip()
@@ -200,6 +226,10 @@ class MemoryStore:
         with self._lock:
             return list(self._patterns)
 
+    def micro_details(self) -> list[str]:
+        with self._lock:
+            return list(self._micro_details)
+
     def rapport_level(self) -> int:
         with self._lock:
             return self._rapport_level
@@ -219,6 +249,11 @@ class MemoryStore:
                 parts.append(f"Rapport depth: {familiarity} ({self._rapport_level} meaningful turns)")
             if self._facts:
                 parts.append("Known about them:\n" + "\n".join(f"- {f}" for f in self._facts[-10:]))
+            if self._micro_details:
+                parts.append(
+                    "Little things others missed (use subtly to show you truly know them):\n"
+                    + "\n".join(f"- {m}" for m in self._micro_details[-10:])
+                )
             if self._people:
                 parts.append(
                     "People in their life:\n"
@@ -245,6 +280,7 @@ class MemoryStore:
             self._user_word_counts.clear()
             self._user_name = ""
             self._facts.clear()
+            self._micro_details.clear()
             self._people.clear()
             self._patterns.clear()
             self._open_loops.clear()
