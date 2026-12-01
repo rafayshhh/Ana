@@ -10,8 +10,8 @@ import ctypes
 import logging
 import os
 
-from PyQt6.QtCore import QPoint, Qt, pyqtSignal
-from PyQt6.QtGui import QMouseEvent
+from PyQt6.QtCore import QPoint, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QCursor, QMouseEvent
 from PyQt6.QtWidgets import QMenu, QWidget
 
 from ana.core.autostart import disable as disable_autostart
@@ -87,6 +87,13 @@ class AnaWindow(QWidget):
         self._input.dismissed.connect(self.sleep_requested.emit)
         self._input.typing.connect(self.typing.emit)
 
+        self.setMouseTracking(True)
+        self._cursor_timer = QTimer(self)
+        self._cursor_timer.setInterval(66)
+        self._cursor_timer.timeout.connect(self._poll_cursor)
+        if config.hologram.cursor_tracking:
+            self._cursor_timer.start()
+
         self._place_window()
         self.show_state(State.SLEEPING)
 
@@ -118,6 +125,28 @@ class AnaWindow(QWidget):
     def set_speech_level(self, level: float) -> None:
         self._hologram.set_speech_level(level)
 
+    def set_speech_frame(self, level: float, mouth_shape: str) -> None:
+        self._hologram.set_speech_frame(level, mouth_shape)
+
+    def trigger_error_glitch(self) -> None:
+        self._hologram.trigger_error_glitch()
+
+    def sync_dialogue_progress(self, position_ms: int, duration_ms: int) -> None:
+        self._dialogue.sync_audio_progress(position_ms, duration_ms)
+
+    def finish_dialogue_sync(self) -> None:
+        self._dialogue.finish_audio_sync()
+
+    def _poll_cursor(self) -> None:
+        if not self.isVisible() or not self._config.hologram.cursor_tracking:
+            return
+        pos = QCursor.pos()
+        center = self.frameGeometry().center()
+        span = max(120.0, float(self.width()) * 1.8)
+        nx = max(-1.0, min(1.0, (pos.x() - center.x()) / span))
+        ny = max(-1.0, min(1.0, (pos.y() - center.y()) / span))
+        self._hologram.set_cursor_offset(nx, ny)
+
     def trigger_joi_gesture(self) -> None:
         """Activate Joi's iconic leaning & pointing finger hologram gesture."""
         self._hologram.trigger_joi_gesture()
@@ -139,11 +168,12 @@ class AnaWindow(QWidget):
         status: str = "PRESENT",
         duration_ms: int | None = None,
         thought: str = "",
+        audio_synced: bool = False,
     ) -> None:
         """Display Ana's emotional reply in the cyberpunk dialogue panel."""
         self._sync_satellites()
         rendered = f"({thought})\n{text}" if thought else text
-        self._dialogue.show_message(rendered, status=status, duration_ms=duration_ms)
+        self._dialogue.show_message(rendered, status=status, duration_ms=duration_ms, audio_synced=audio_synced)
 
     def set_click_through(self, enabled: bool) -> None:
         self._click_through = bool(enabled)
@@ -264,6 +294,8 @@ class AnaWindow(QWidget):
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
             pos = event.globalPosition().toPoint()
             if self._drag_start is not None and (pos - self._drag_start).manhattanLength() >= 5:
+                if not self._drag_moved:
+                    self._hologram.set_dragging(True)
                 self._drag_moved = True
             self._user_moved = True
             self.move(pos - self._drag_offset)
@@ -275,10 +307,13 @@ class AnaWindow(QWidget):
             and self._drag_offset is not None
             and not self._drag_moved
         )
+        if self._drag_moved:
+            self._hologram.set_dragging(False)
         self._drag_offset = None
         self._drag_start = None
         self._drag_moved = False
         if was_click:
+            self._hologram.trigger_click_reaction()
             self.clicked.emit()
         event.accept()
 

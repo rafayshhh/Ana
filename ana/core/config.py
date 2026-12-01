@@ -28,11 +28,27 @@ PROJECT_ROOT = _project_root()
 CONFIG_FILENAME = "config.json"
 
 DEFAULT_STT_PHRASES = (
+    "Ana",
+    "Rafay",
     "Open dashboard Ana",
     "Organize my Downloads",
+    "Open Side Projects on Desktop",
     "Valorant kholo",
     "Spotify chalao",
     "Chrome open karo",
+    "Open VS Code",
+    "Open Cursor",
+    "Open Discord",
+    "Open CurseForge",
+    "Storage health",
+    "System specs",
+    "Check temperatures",
+    "Volume up",
+    "Volume down",
+    "Take a screenshot",
+    "Lock screen",
+    "Kya haal hai",
+    "Theek hai",
 )
 
 DEFAULT_WAKE_VARIANTS = (
@@ -74,8 +90,15 @@ DEFAULTS: dict = {
     },
     "hologram": {
         "fps": 45,
-        "scanlines": True,
+        "scanlines": False,
         "glitch_effects": True,
+        "glitch_intensity": 0.55,
+        "flicker_amount": 0.05,
+        "cursor_tracking": True,
+        "lip_sync": True,
+        "particles": True,
+        "materialize_ms": 550,
+        "quality": "auto",
         "idle_opacity": 0.62,
         "active_opacity": 0.96,
         "ambient_joi": False,
@@ -88,12 +111,12 @@ DEFAULTS: dict = {
     },
     "audio": {
         "input_device": None,
-        "max_gain": 25,
-        "target_peak": 0.42,
+        "max_gain": 30,
+        "target_peak": 0.48,
         "vad_aggressiveness": 1,
-        "vad_floor": 0.002,
-        "silence_end_seconds": 1.4,
-        "pre_roll_seconds": 0.45,
+        "vad_floor": 0.0018,
+        "silence_end_seconds": 1.6,
+        "pre_roll_seconds": 0.6,
         "gate_ratio": 1.5,
     },
     "voice": {
@@ -102,10 +125,10 @@ DEFAULTS: dict = {
         "language": "en-us",
         "sample_rate": 16000,
         "input_device": None,
-        "silence_ms": 1400,
+        "silence_ms": 1600,
         "max_record_s": 25,
         "speech_start_timeout_s": 8,
-        "vad_threshold": 0.002,
+        "vad_threshold": 0.0018,
         "hotkey": "f9",
         "barge_in_enabled": False,
     },
@@ -120,6 +143,7 @@ DEFAULTS: dict = {
     "stt": {
         "provider": "groq",
         "model": "whisper-large-v3-turbo",
+        "language_hint": "en",
         "temperature": 0,
         "silence_peak": 0.003,
         "daily_warn_at": 1800,
@@ -132,6 +156,7 @@ DEFAULTS: dict = {
         "model": "gemini-2.5-flash-preview-tts",
         "voice_name": "Aoede",
         "edge_voice": "en-US-AvaNeural",
+        "speed": 1.15,
         "timeout_s": 10.0,
     },
     "sounds": {
@@ -203,8 +228,15 @@ class UiSettings:
 @dataclass(frozen=True)
 class HologramSettings:
     fps: int = 45
-    scanlines: bool = True
+    scanlines: bool = False
     glitch_effects: bool = True
+    glitch_intensity: float = 0.55
+    flicker_amount: float = 0.05
+    cursor_tracking: bool = True
+    lip_sync: bool = True
+    particles: bool = True
+    materialize_ms: int = 550
+    quality: str = "auto"
     idle_opacity: float = 0.62
     active_opacity: float = 0.96
     ambient_joi: bool = False
@@ -219,12 +251,12 @@ class HologramSettings:
 @dataclass(frozen=True)
 class AudioSettings:
     input_device: int | str | None = None
-    max_gain: float = 25.0
-    target_peak: float = 0.42
+    max_gain: float = 30.0
+    target_peak: float = 0.48
     vad_aggressiveness: int = 1
-    vad_floor: float = 0.002
-    silence_end_seconds: float = 1.4
-    pre_roll_seconds: float = 0.45
+    vad_floor: float = 0.0018
+    silence_end_seconds: float = 1.6
+    pre_roll_seconds: float = 0.6
     gate_ratio: float = 1.5
 
     def vad_threshold(self) -> float:
@@ -239,10 +271,10 @@ class VoiceSettings:
     language: str = "en-us"
     sample_rate: int = 16000
     input_device: int | str | None = None
-    silence_ms: int = 1400
+    silence_ms: int = 1600
     max_record_s: float = 25.0
     speech_start_timeout_s: float = 8.0
-    vad_threshold: float = 0.002
+    vad_threshold: float = 0.0018
     hotkey: str = "f9"
     barge_in_enabled: bool = False
 
@@ -261,6 +293,7 @@ class WakeWordSettings:
 class SttSettings:
     provider: str = "groq"
     model: str = "whisper-large-v3-turbo"
+    language_hint: str = "en"
     temperature: float = 0.0
     silence_peak: float = 0.003
     daily_warn_at: int = 1800
@@ -279,6 +312,7 @@ class TtsSettings:
     model: str = "gemini-2.5-flash-preview-tts"
     voice_name: str = "Aoede"
     edge_voice: str = "en-US-AvaNeural"
+    speed: float = 1.15
     timeout_s: float = 10.0
 
 
@@ -490,10 +524,19 @@ def load_config(root: Path = PROJECT_ROOT) -> Config:
     holo_data = _as_dict(data.get("hologram"))
     ambient_min = max(15, _int(holo_data, "ambient_min_s", 45))
     ambient_max = max(ambient_min, _int(holo_data, "ambient_max_s", 110))
+    raw_quality = str(holo_data.get("quality", "auto")).strip().lower()
+    quality = raw_quality if raw_quality in {"auto", "high", "low"} else "auto"
     hologram = HologramSettings(
         fps=max(15, min(60, _int(holo_data, "fps", 45))),
-        scanlines=bool(holo_data.get("scanlines", True)),
+        scanlines=bool(holo_data.get("scanlines", False)),
         glitch_effects=bool(holo_data.get("glitch_effects", True)),
+        glitch_intensity=max(0.0, min(1.0, _float(holo_data, "glitch_intensity", 0.55))),
+        flicker_amount=max(0.0, min(0.25, _float(holo_data, "flicker_amount", 0.05))),
+        cursor_tracking=bool(holo_data.get("cursor_tracking", True)),
+        lip_sync=bool(holo_data.get("lip_sync", True)),
+        particles=bool(holo_data.get("particles", True)),
+        materialize_ms=max(200, min(1500, _int(holo_data, "materialize_ms", 550))),
+        quality=quality,
         idle_opacity=_float(holo_data, "idle_opacity", 0.62),
         active_opacity=_float(holo_data, "active_opacity", 0.96),
         ambient_joi=bool(holo_data.get("ambient_joi", True)),
@@ -548,6 +591,7 @@ def load_config(root: Path = PROJECT_ROOT) -> Config:
     stt = SttSettings(
         provider=str(stt_data.get("provider", "groq")).strip().lower() or "groq",
         model=str(stt_data.get("model", SttSettings.model)),
+        language_hint=str(stt_data.get("language_hint", SttSettings.language_hint)).strip(),
         temperature=_float(stt_data, "temperature", 0.0),
         silence_peak=_float(stt_data, "silence_peak", 0.003),
         daily_warn_at=_int(stt_data, "daily_warn_at", 1800),
@@ -562,6 +606,7 @@ def load_config(root: Path = PROJECT_ROOT) -> Config:
         model=str(tts_data.get("model", TtsSettings.model)),
         voice_name=str(tts_data.get("voice_name", TtsSettings.voice_name)),
         edge_voice=str(tts_data.get("edge_voice", TtsSettings.edge_voice)),
+        speed=max(0.75, min(1.75, _float(tts_data, "speed", TtsSettings.speed))),
         timeout_s=_float(tts_data, "timeout_s", 12.0),
     )
 

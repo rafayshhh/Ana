@@ -9,7 +9,10 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+
+from rapidfuzz import fuzz, process
 
 log = logging.getLogger(__name__)
 
@@ -24,12 +27,15 @@ PHRASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("lookout_watch", ("tell me when", "watch my screen for", "stop watching")),
     ("read_clipboard", ("read clipboard", "what did i copy", "explain what i copied", "check clipboard")),
     ("media_control", ("what song is playing", "whats playing", "now playing", "pause music", "resume music", "next track", "previous track", "skip song")),
+    ("system_control", ("volume up", "volume down", "volume mute", "mute volume", "unmute volume", "set volume", "volume", "brightness up", "brightness down", "set brightness", "brightness", "lock screen", "lock my pc", "close window", "minimize window", "maximize window", "snap window", "switch window", "alt tab", "scroll up", "scroll down", "set timer", "set a timer", "set alarm", "set an alarm", "battery status", "check battery", "wifi on", "wifi off", "turn on wifi", "turn off wifi", "bluetooth on", "bluetooth off", "turn on bluetooth", "turn off bluetooth", "empty recycle bin", "empty trash", "shutdown pc", "shut down pc", "shut down", "shutdown", "restart pc", "restart computer", "sign out", "log off", "sleep pc", "put pc to sleep", "kill process", "kill ", "close app ", "type text ")),
     ("draw_screen", ("draw on screen", "clear screen ink", "erase ink", "draw")),
-    ("system_specs", ("system specs", "pc specs", "storage health", "disk health", "cpu temperature", "gpu temperature", "check temperature", "hardware specs")),
+    ("storage_health", ("storage health", "disk health", "ssd health", "nvme health", "drive health", "check storage health", "check disk health")),
+    ("temperatures", ("temperatures", "temperature", "temps", "check temperature", "check temperatures", "check temps", "cpu temperature", "gpu temperature", "cpu temp", "gpu temp")),
+    ("system_specs", ("system properties", "system specs", "pc specs", "hardware specs", "computer specs")),
     ("system_status", ("system status", "check system status", "pc status", "check ram", "check cpu", "what is my ip", "whats my ip")),
     ("read_metadata", ("read metadata of", "check metadata of", "show metadata of", "metadata of", "read metadata")),
-    ("delete_metadata", ("delete metadata of", "strip metadata from", "remove metadata from", "clean metadata of", "delete metadata")),
-    ("forensic_inspect", ("forensic inspect", "forensics on", "check file hash", "inspect file forensics", "network forensics")),
+    ("delete_metadata", ("delete metadata of", "strip metadata from", "strip metadata of", "remove metadata from", "remove metadata of", "clean metadata of", "delete metadata")),
+    ("forensic_inspect", ("forensic inspect", "forensics on", "check file hash", "inspect file forensics", "network forensics", "persistence check", "process audit", "forensic timeline", "event log summary", "folder sweep")),
     ("create_folder", ("create folder", "make folder", "new folder", "create directory")),
     ("remove_background", ("remove background of", "remove background from", "remove bg of", "remove background")),
     ("convert_file", ("convert file", "convert")),
@@ -141,6 +147,13 @@ _TRAILING_VERBS = {
     "sort": "organize_files",
 }
 _FILE_WORDS = {"cv", "file", "pdf", "doc", "docx", "resume", "folder", "document"}
+_STT_TYPOS: dict[str, str] = {
+    "orenize": "organize",
+    "sotify": "spotify",
+}
+_FOLDER_OPEN_RE = re.compile(
+    r"^open\s+(?:the\s+|my\s+)?(.+?)\s+(?:folder|directory)(?:\s+(?:on|in)\s+(?:the\s+|my\s+)?(.+))?$"
+)
 _log_text = True
 
 
@@ -158,7 +171,10 @@ ALLOWED_ACTIONS: tuple[str, ...] = (
     "open_vscode",
     "open_terminal",
     "system_status",
+    "system_control",
     "system_specs",
+    "storage_health",
+    "temperatures",
     "read_metadata",
     "delete_metadata",
     "forensic_inspect",
@@ -211,7 +227,8 @@ def _shown(text: str) -> str:
 def normalise(text: str) -> str:
     """Lowercase, drop punctuation, and strip wake words, polite wrappers, or trailing filler."""
     cleaned = _PUNCT.sub(" ", (text or "").lower())
-    tokens = [token.strip("._/-") for token in cleaned.split()]
+    cleaned = cleaned.replace("manner data", "metadata")
+    tokens = [_STT_TYPOS.get(token.strip("._/-"), token.strip("._/-")) for token in cleaned.split()]
     tokens = [token for token in tokens if token]
 
     changed = True
@@ -255,19 +272,32 @@ def parse(text: str) -> ParsedCommand | None:
         if target:
             return ParsedCommand("open_vscode", target, cleaned)
 
+    folder_m = _FOLDER_OPEN_RE.match(lowered)
+    if folder_m:
+        name_part = folder_m.group(1).strip()
+        parent_part = (folder_m.group(2) or "").strip()
+        target = f"{parent_part}/{name_part}" if parent_part else name_part
+        return ParsedCommand("open_folder", target, cleaned)
+
     for action, prefixes in PHRASES:
         for prefix in prefixes:
             if lowered == prefix:
+                if action == "system_control":
+                    return ParsedCommand("system_control", cleaned, cleaned)
+                if action == "forensic_inspect":
+                    return ParsedCommand("forensic_inspect", cleaned, cleaned)
                 if action == "organize_files":
                     return ParsedCommand("organize_files", "downloads", cleaned)
-                if action in {"undo_organize", "undo_action", "search_past_conversations", "train_situations", "take_screenshot", "look_at_screen", "lookout_watch", "read_clipboard", "media_control", "draw_screen", "open_vscode", "open_terminal", "system_status", "system_specs", "forensic_inspect", "paste_text", "start_dictation", "stop_dictation"}:
+                if action in {"undo_organize", "undo_action", "search_past_conversations", "train_situations", "take_screenshot", "look_at_screen", "lookout_watch", "read_clipboard", "media_control", "draw_screen", "open_vscode", "open_terminal", "system_status", "system_specs", "storage_health", "temperatures", "forensic_inspect", "paste_text", "start_dictation", "stop_dictation", "open_dashboard"}:
                     return ParsedCommand(action, "", cleaned)
                 if action == "open_folder" and prefix.startswith("open "):
                     folder_name = prefix[5:].strip()
                     if folder_name not in {"folder", "directory"}:
                         return ParsedCommand("open_folder", folder_name, cleaned)
                 continue
-            if lowered.startswith(prefix + " "):
+            if lowered.startswith(prefix + " ") or (prefix.endswith(" ") and lowered.startswith(prefix)):
+                if action == "system_control":
+                    return ParsedCommand("system_control", cleaned, cleaned)
                 argument = cleaned[len(prefix) :].strip()
                 if action == "organize_files" and argument.startswith("my "):
                     argument = argument[3:].strip()
@@ -375,3 +405,86 @@ def _parse_trailing_verb(cleaned: str) -> ParsedCommand | None:
     if not argument:
         return None
     return ParsedCommand(kind, argument, cleaned)
+
+
+_NO_ARG_ACTIONS = {
+    "undo_organize",
+    "undo_action",
+    "open_dashboard",
+    "take_screenshot",
+    "look_at_screen",
+    "read_clipboard",
+    "media_control",
+    "system_specs",
+    "storage_health",
+    "temperatures",
+    "system_status",
+    "start_dictation",
+    "stop_dictation",
+    "open_terminal",
+    "open_vscode",
+}
+
+
+def fuzzy_correct_command(
+    text: str,
+    app_names: Sequence[str] = (),
+) -> tuple[ParsedCommand | None, str | None, ParsedCommand | None]:
+    """Fuzzy-match a transcript against known commands and app names before the LLM.
+
+    Returns (repaired_command, confirmation_prompt, candidate_command).
+    - High confidence (>= 88): returns (repaired_command, None, None).
+    - Medium/low confidence (70..87): returns (None, "Did you say ...?", candidate_command).
+    - No match: returns (None, None, None).
+    """
+    cleaned = normalise(text)
+    if not cleaned:
+        return None, None, None
+    tokens = cleaned.split()
+    if len(tokens) > 6:
+        return None, None, None
+
+    apps = [str(a).strip().lower() for a in app_names if str(a).strip()]
+    # 1. Explicit "open/launch/start <app>" where <app> has an STT typo
+    if len(tokens) >= 2 and tokens[0] in {"open", "launch", "start", "run"} and apps:
+        arg = " ".join(tokens[1:])
+        if arg not in apps and len(arg) >= 3:
+            match = process.extractOne(arg, apps, scorer=fuzz.WRatio)
+            if match is not None:
+                best_app, score, _ = match
+                candidate = ParsedCommand("open_app", best_app, cleaned, source="fuzzy")
+                if score >= 88:
+                    return candidate, None, None
+                if score >= 68:
+                    return None, f"Did you say open {best_app.title()}?", candidate
+
+    # 2. If keyword_parse already matched cleanly, no fuzzy confirmation needed
+    if parse(text) is not None:
+        return None, None, None
+
+    # 3. Match short utterances against known parameterless commands + "open <app>"
+    phrase_map: dict[str, ParsedCommand] = {}
+    for action, prefixes in PHRASES:
+        if action in _NO_ARG_ACTIONS:
+            for p in prefixes:
+                if len(p.split()) >= 2:
+                    phrase_map[p] = ParsedCommand(action, "", cleaned, source="fuzzy")
+    for app in apps:
+        phrase_map[f"open {app}"] = ParsedCommand("open_app", app, cleaned, source="fuzzy")
+
+    if not phrase_map:
+        return None, None, None
+
+    match = process.extractOne(cleaned, list(phrase_map.keys()), scorer=fuzz.ratio)
+    if match is None:
+        return None, None, None
+    best_phrase, score, _ = match
+    if abs(len(cleaned) - len(best_phrase)) > max(6, len(best_phrase) // 2):
+        return None, None, None
+    candidate = phrase_map[best_phrase]
+    if score >= 88:
+        return candidate, None, None
+    if score >= 76:
+        pretty = best_phrase.title() if candidate.action == "open_app" else best_phrase
+        return None, f"Did you say {pretty}?", candidate
+    return None, None, None

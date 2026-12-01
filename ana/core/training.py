@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +19,22 @@ DEFAULT_SUBREDDITS: tuple[str, ...] = (
     "relationship_advice",
     "dating_advice",
 )
+
+_RELATIONSHIP_SUBREDDITS: frozenset[str] = frozenset(DEFAULT_SUBREDDITS)
+_RELATIONSHIP_INTENT_RE = re.compile(
+    r"\b("
+    r"relationship|relationships|breakup|breakups|break up|broke up|"
+    r"girlfriend|boyfriend|gf|bf|dating|date|heartbreak|heartbroken|"
+    r"crush|love life|marriage|divorce|cheating|text my ex|"
+    r"ex girlfriend|ex boyfriend|my ex|miss her|miss him"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_relationship_query(text: str) -> bool:
+    """Return True only when the user explicitly brings up a relationship or breakup."""
+    return bool(_RELATIONSHIP_INTENT_RE.search(text or ""))
 
 BR2049_SUBREDDITS: tuple[str, ...] = (
     "bladerunner",
@@ -226,15 +243,32 @@ class SituationTrainer:
             return list(self._situations)
 
     def relevant_lessons(self, text: str, limit: int = 3) -> list[str]:
-        """Return up to `limit` cached lessons matching words in `text`."""
-        words = {w.lower() for w in (text or "").split() if len(w) > 3}
+        """Return up to `limit` cached lessons matching `text`.
+
+        Relationship/breakup lessons are strictly opt-in: they are NEVER
+        injected unless the user explicitly talks about a relationship or
+        asks for advice about one.
+        """
+        allow_relationship = is_relationship_query(text)
+        words = {w.lower().strip(".,!?\"'") for w in (text or "").split() if len(w.strip(".,!?\"'")) > 3}
         with self._lock:
             if not self._situations:
                 return []
             scored: list[tuple[int, str]] = []
             for item in self._situations:
-                blob = f"{item.get('topic', '')} {item.get('title', '')} {item.get('insight', '')}".lower()
+                sub = str(item.get("subreddit", "")).lower()
+                topic = str(item.get("topic", "")).lower()
+                is_rel_item = (
+                    sub in _RELATIONSHIP_SUBREDDITS
+                    or "breakup" in topic
+                    or "relationship" in topic
+                )
+                if is_rel_item and not allow_relationship:
+                    continue
+                blob = f"{topic} {item.get('title', '')} {item.get('insight', '')}".lower()
                 hits = sum(1 for w in words if w in blob)
+                if hits <= 0 and not (is_rel_item and allow_relationship):
+                    continue
                 summary = f"[r/{item.get('subreddit', 'life')}] {item.get('title', '')}: {item.get('insight', '')[:160]}"
                 scored.append((hits, summary))
             scored.sort(key=lambda pair: pair[0], reverse=True)

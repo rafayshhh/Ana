@@ -64,7 +64,8 @@ def run_terminal(argument: str, ctx: ActionContext) -> ActionResult:
         cmd = [wt, "-d", str(target)]
     else:
         ps = shutil.which("powershell") or "powershell.exe"
-        cmd = [ps, "-NoExit", "-Command", f"Set-Location -LiteralPath '{target}'"]
+        safe_target = str(target).replace("'", "''")
+        cmd = [ps, "-NoExit", "-Command", f"Set-Location -LiteralPath '{safe_target}'"]
 
     log.info("Opening terminal in %s: %s", target, cmd)
     try:

@@ -25,9 +25,12 @@ from ana.actions.clipboard_read import ClipboardPlan
 from ana.actions.delete_file import DeletePlan, send_to_recycle_bin
 from ana.actions.draw_screen import DrawPlan
 from ana.actions.file_ops import CopyPlan, PastePlan
+from ana.actions.forensics import HashLookupPlan, execute_hash_lookup
 from ana.actions.organize_files import MovePlan
 from ana.actions.play_song import update_yt_dlp
 from ana.actions.screen_vision import LookoutPlan, VisionPlan
+from ana.actions.system_control import RiskyActionPlan, TimerPlan, execute_risky_action
+from ana.actions.system_specs import HardwareDialogPlan
 from ana.actions.take_screenshot import ScreenshotPlan
 from ana.audio.sounds import SoundPlayer
 from ana.audio.voice_out import VoiceResponder
@@ -43,6 +46,7 @@ from ana.core.runner import CommandRunner, TurnOutcome
 from ana.core.state import State, StateMachine
 from ana.ui.chat_window import ChatWindow
 from ana.ui.dashboard import DashboardWindow
+from ana.ui.hardware_dialogs import HardwareDiagnosticDialog
 from ana.ui.ink_overlay import InkOverlay
 from ana.ui.onboarding import OnboardingWindow
 from ana.ui.organize_preview import OrganizePreviewWindow
@@ -189,9 +193,17 @@ def run(autostart: bool = False) -> int:
     chat = ChatWindow()
     chat.set_tts_enabled(config.tts.enabled)
     runner = CommandRunner(config, parent=app)
+    chat.load_history(runner.brain.history_db.recent_chronological(40))
     results = FileResultsWindow()
     organize_preview = OrganizePreviewWindow(config.organize_history_path)
-    dashboard = DashboardWindow(runner.brain.history_db, runner.brain.memory, runner.brain.trainer)
+    dashboard = DashboardWindow(
+        runner.brain.history_db,
+        runner.brain.memory,
+        runner.brain.trainer,
+        config=config,
+        usage_tracker=runner.brain.usage,
+    )
+    hw_dialog = HardwareDiagnosticDialog()
     onboarding = OnboardingWindow()
     ink_overlay = InkOverlay()
     lookout_watcher = LookoutWatcher()
@@ -212,6 +224,8 @@ def run(autostart: bool = False) -> int:
         # Update chat mic button feedback
         chat.set_mic_active(state is State.LISTENING)
         chat.set_thinking(state is State.WORKING)
+        mic_label = "Muted" if wake_word.muted else ("Listening" if state is State.LISTENING else "Ready")
+        dashboard.set_runtime_status(state.name, mic_label)
 
         if state is State.LISTENING:
             wake_word.set_barge_in(False)
@@ -354,9 +368,8 @@ def run(autostart: bool = False) -> int:
             if tts is not None:
                 tts.stop()
             runner.brain.memory.mark_interrupted(heard)
-            machine.interrupt_speaking()
         chat.append_user(text)
-        machine.heard_command(text)
+        machine.submit_text(text)
 
     def on_chat_entered(text: str) -> None:
         voice = services.get("voice")
@@ -472,6 +485,7 @@ def run(autostart: bool = False) -> int:
                 input_mode="text",
                 skip_memory=True,
                 image_bytes=png_bytes,
+                background=True,
             )
 
     lookout_timer.timeout.connect(_on_lookout_tick)
@@ -521,6 +535,18 @@ def run(autostart: bool = False) -> int:
         resp = outcome.response
         act = outcome.action_result
 
+        if outcome.background:
+            alert_text = (resp.reply or "").strip()
+            if not alert_text or resp.action == "unknown":
+                return
+            window.show_emotion(resp.emotion)
+            chat.append_ana(alert_text, resp.emotion)
+            window.show_dialogue(alert_text, status="LOOKOUT", duration_ms=config.ui.bubble_ms)
+            tts = services.get("tts")
+            if tts is not None and tts.enabled:
+                tts.speak(alert_text, resp.emotion)
+            return
+
         window.show_emotion(resp.emotion)
         sounds = services.get("sounds")
         if resp.emotion == "lonely_fix" and sounds is not None:
@@ -536,6 +562,51 @@ def run(autostart: bool = False) -> int:
                 results.show_results(act.message, act.files, window.frameGeometry())
             if isinstance(act.plan, MovePlan):
                 organize_preview.show_plan(act.plan, window.frameGeometry())
+            elif isinstance(act.plan, HardwareDialogPlan):
+                hw_dialog.show_plan(act.plan)
+            elif isinstance(act.plan, TimerPlan):
+                timer_ms = max(1000, act.plan.seconds * 1000)
+                timer_label = act.plan.label
+
+                def _fire_timer(lbl: str = timer_label) -> None:
+                    msg = f"Timer finished: {lbl}"
+                    chat.append_ana(msg, "attentive")
+                    window.show_dialogue(msg, status="TIMER", duration_ms=8000)
+                    tts_obj = services.get("tts")
+                    if tts_obj is not None and tts_obj.enabled:
+                        tts_obj.speak(msg, "attentive")
+
+                QTimer.singleShot(timer_ms, _fire_timer)
+            elif isinstance(act.plan, RiskyActionPlan):
+                choice = QMessageBox.question(
+                    window,
+                    "Confirm System Action",
+                    f"Are you sure you want to: {act.plan.label}?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if choice == QMessageBox.StandardButton.Yes:
+                    exec_res = execute_risky_action(act.plan)
+                    act.ok = exec_res.ok
+                    act.message = exec_res.message
+                else:
+                    act.ok = False
+                    act.message = f"Cancelled: {act.plan.label}."
+            elif isinstance(act.plan, HashLookupPlan):
+                choice = QMessageBox.question(
+                    window,
+                    "Confirm VirusTotal Hash Lookup",
+                    f"Send ONLY the SHA-256 hash (no file upload) to VirusTotal?\n\n{act.plan.label}\n{act.plan.sha256}",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if choice == QMessageBox.StandardButton.Yes:
+                    vt_res = execute_hash_lookup(act.plan)
+                    act.ok = vt_res.ok
+                    act.message = vt_res.message
+                else:
+                    act.ok = False
+                    act.message = "VirusTotal hash lookup cancelled."
             elif isinstance(act.plan, DrawPlan):
                 ink_overlay.show_shapes(act.plan.shapes, duration_ms=act.plan.duration_ms)
             elif isinstance(act.plan, CopyPlan):
@@ -606,12 +677,15 @@ def run(autostart: bool = False) -> int:
                 )
                 if choice == QMessageBox.StandardButton.Yes:
                     if send_to_recycle_bin(act.plan.target):
-                        window.say(f"Moved {act.plan.target.name} to Recycle Bin.")
+                        act.ok = True
+                        act.message = f"Moved {act.plan.target.name} to Recycle Bin."
                     else:
-                        window.say(f"Could not delete {act.plan.target.name}.")
+                        act.ok = False
+                        act.message = f"Could not delete {act.plan.target.name}."
                 else:
-                    window.say("Delete cancelled. File kept.")
-            if resp.action == "system_status" and act.ok and act.message:
+                    act.ok = False
+                    act.message = "Delete cancelled. File kept."
+            if resp.action in {"system_status", "system_specs", "storage_health", "temperatures", "read_metadata", "read_file", "forensic_inspect"} and act.ok and act.message:
                 display_text = act.message
             else:
                 display_text = resp.reply if resp.reply and act.ok else (act.message or resp.reply)
@@ -625,9 +699,7 @@ def run(autostart: bool = False) -> int:
         if resp.action == "start_dictation":
             dictation.start()
             window.show_dialogue("I'm listening—speak and I'll type for you. Say 'stop writing' when done.", status="DICTATING", duration_ms=5000)
-            voice = services.get("voice")
-            if voice is not None and voice.enabled:
-                QTimer.singleShot(250, voice.start_capture)
+            machine.command_finished(keep_listening=True)
             return
 
         if resp.action == "stop_dictation":
@@ -645,13 +717,18 @@ def run(autostart: bool = False) -> int:
                 machine.sleep()
             return
 
+        if act is not None and not act.ok:
+            window.trigger_error_glitch()
+
         if display_text:
             duration = None if resp.keep_listening else config.ui.bubble_ms
+            tts = services.get("tts")
             window.show_dialogue(
                 display_text,
                 status="with you",
                 duration_ms=duration,
                 thought=resp.thought,
+                audio_synced=bool(tts is not None and tts.enabled),
             )
 
         tts = services.get("tts")
@@ -680,6 +757,9 @@ def run(autostart: bool = False) -> int:
     window.joi_moment_requested.connect(lambda: trigger_joi_moment(ambient=False))
     chat.command_entered.connect(on_chat_entered)
     chat.wake_requested.connect(machine.wake)
+    dashboard.action_requested.connect(
+        lambda act, arg: runner.submit(f"{act.replace('_', ' ')} {arg}".strip(), input_mode="text")
+    )
 
     def start_speech_and_audio() -> None:
         if services.get("ready"):
@@ -740,8 +820,10 @@ def run(autostart: bool = False) -> int:
 
         tts.started.connect(lambda: window.set_speaking(True))
         tts.started.connect(machine.extend_speaking)
-        tts.speech_level_changed.connect(window.set_speech_level)
+        tts.speech_frame_changed.connect(window.set_speech_frame)
+        tts.playback_progress.connect(window.sync_dialogue_progress)
         tts.finished.connect(lambda: window.set_speaking(False))
+        tts.finished.connect(window.finish_dialogue_sync)
         tts.finished.connect(lambda: QTimer.singleShot(AUDIO_TAIL_MS, machine.finish_speaking))
 
         voice.model_loading.connect(lambda: window.say(LOADING_MESSAGE))

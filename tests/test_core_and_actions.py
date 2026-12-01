@@ -886,6 +886,60 @@ class VoiceAndAudioTests(unittest.TestCase):
             self.assertFalse(dc.handle_transcript("stop writing", None))
             self.assertFalse(dc.active)
 
+    def test_bugfix_regressions_parser_folder_terminal_and_brain(self) -> None:
+        from ana.actions import ActionContext, dev_tools, file_ops
+        from ana.core.config import Config
+        from ana.core.memory import MemoryStore
+
+        for phrase in ("open dashboard", "dashboard", "show dashboard"):
+            parsed = keyword_parse(phrase)
+            self.assertIsNotNone(parsed, msg=phrase)
+            self.assertEqual(parsed.action, "open_dashboard")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = ActionContext(Config(root=root, search_dirs=(str(root),)))
+
+            res = file_ops.run_create_folder(f"CaseNotes In {root}", ctx)
+            self.assertTrue(res.ok, res.message)
+            self.assertTrue((root / "CaseNotes").is_dir())
+
+            quote_dir = root / "O'Connor"
+            quote_dir.mkdir()
+            with (
+                mock.patch("ana.actions.dev_tools.shutil.which", side_effect=lambda name: None if "wt" in name else "powershell.exe"),
+                mock.patch("ana.actions.dev_tools.subprocess.Popen") as popen_mock,
+            ):
+                term_res = dev_tools.run_terminal(str(quote_dir), ctx)
+                self.assertTrue(term_res.ok)
+                cmd = popen_mock.call_args.args[0]
+                self.assertIn("O''Connor", cmd[-1])
+
+            cfg = Config(
+                root=root,
+                llm=LlmSettings(enabled=True, fallback_providers=("openai",), fallback_models=()),
+            )
+            mem = MemoryStore(root / "mem.json")
+            mem.add_fact("User loves Blade Runner 2049")
+            brain = AnaBrain(cfg, memory=mem)
+            with (
+                mock.patch.object(brain, "_ensure_client", return_value=object()),
+                mock.patch.object(brain, "_request", return_value='{"action": "chat", "target": "", "reply": ""}'),
+            ):
+                empty_resp = brain.respond("lookout check", skip_memory=True, allow_empty_reply=True)
+                self.assertEqual(empty_resp.reply, "")
+
+            brain._key_pool._keys = ["k1"]
+            with (
+                mock.patch.object(brain._key_pool, "refresh", return_value=["k1"]),
+                mock.patch.object(brain._key_pool, "candidates", return_value=[]),
+                mock.patch("ana.core.brain.call_provider", return_value='{"action":"chat","target":"","reply":"hi"}') as cp_mock,
+            ):
+                fb_resp = brain.respond("hey ana")
+                self.assertEqual(fb_resp.source, "openai")
+                prompt_sent = cp_mock.call_args.args[3]
+                self.assertIn("User loves Blade Runner 2049", prompt_sent)
+
 
 if __name__ == "__main__":
     unittest.main()

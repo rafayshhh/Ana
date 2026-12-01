@@ -59,9 +59,28 @@ def resolve_folder(query: str, ctx: ActionContext) -> Path | None:
     if explicit.is_dir():
         return explicit
 
+    search_roots = ctx.config.resolved_search_dirs()
+    min_score = 80
+    if "/" in cleaned or "\\" in cleaned:
+        sep = "/" if "/" in cleaned else "\\"
+        parent_q, child_q = cleaned.split(sep, 1)
+        parent_dir = resolve_folder(parent_q.strip(), ctx)
+        if parent_dir is not None and child_q.strip():
+            search_roots = [parent_dir]
+            lowered = child_q.strip().lower()
+            min_score = 72
+    elif " on " in lowered or " in " in lowered:
+        split_tok = " on " if " on " in lowered else " in "
+        child_q, parent_q = lowered.split(split_tok, 1)
+        parent_dir = resolve_folder(parent_q.strip(), ctx)
+        if parent_dir is not None and child_q.strip():
+            search_roots = [parent_dir]
+            lowered = child_q.strip()
+            min_score = 72
+
     best_score = 0.0
     best_path: Path | None = None
-    for root in ctx.config.resolved_search_dirs():
+    for root in search_roots:
         if root.name.lower() == lowered:
             return root
         root_depth = len(root.parts)
@@ -75,7 +94,7 @@ def resolve_folder(query: str, ctx: ActionContext) -> Path | None:
                 if d_low == lowered:
                     return current / dname
                 score = fuzz.WRatio(lowered, d_low)
-                if score > best_score and score >= 80:
+                if score > best_score and score >= min_score:
                     best_score = score
                     best_path = current / dname
     return best_path

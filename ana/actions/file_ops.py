@@ -38,8 +38,9 @@ def run_create_folder(argument: str, ctx: ActionContext) -> ActionResult:
     if not raw:
         return ActionResult.failure("What should I name the new folder?")
 
-    if " in " in raw.lower():
-        name_part, parent_part = raw.rsplit(" in ", 1)
+    in_idx = raw.lower().rfind(" in ")
+    if in_idx != -1:
+        name_part, parent_part = raw[:in_idx], raw[in_idx + 4 :]
         parent = resolve_folder(parent_part.strip(), ctx)
         if parent is None:
             return ActionResult.failure(f'Could not find parent folder "{parent_part.strip()}".')
@@ -100,6 +101,24 @@ def run_convert_file(argument: str, ctx: ActionContext) -> ActionResult:
 
     src_query, target_fmt = m.group(1).strip(), m.group(2).strip().lower()
     src = resolve_target_file(src_query, ctx)
+    if src is None:
+        # Handle natural descriptions like "png on desktop" or "the png file at desktop".
+        ext_match = re.search(r"\b(png|jpg|jpeg|webp|bmp|gif|mp3|wav|mp4|mkv|pdf|txt|md)\b", src_query, re.IGNORECASE)
+        folder_match = re.search(r"\b(?:on|in|at)\s+(?:the\s+|my\s+)?([a-z0-9_ .-]+)$", src_query, re.IGNORECASE)
+        if ext_match and folder_match:
+            src_ext_q = f".{ext_match.group(1).lower()}"
+            folder_dir = resolve_folder(folder_match.group(1).strip(), ctx)
+            if folder_dir is not None and folder_dir.is_dir():
+                matches = [p for p in folder_dir.iterdir() if p.is_file() and p.suffix.lower() == src_ext_q]
+                if len(matches) == 1:
+                    src = matches[0]
+                elif len(matches) > 1:
+                    names = ", ".join(p.name for p in matches[:5])
+                    return ActionResult.failure(
+                        f"Found {len(matches)} {src_ext_q} files in {folder_dir.name}: {names}. Which one?"
+                    )
+                else:
+                    return ActionResult.failure(f"No {src_ext_q} files found in {folder_dir.name}.")
     if src is None:
         return ActionResult.failure(f'Could not find file "{src_query}" to convert.')
 

@@ -359,6 +359,23 @@ class UiTests(unittest.TestCase):
         tts.stop()
         self.assertGreater(tts._speech_generation, gen_before)
 
+    def test_wakeword_stop_only_accepted_in_barge_in_mode(self) -> None:
+        from ana.core.config import Config, VoiceSettings, WakeWordSettings
+        from ana.voice.wake_listener import WakeWordListener
+        from ana.voice.wakeword import VoskWakeWordDetector
+
+        detector = VoskWakeWordDetector(WakeWordSettings(), VoiceSettings())
+        self.assertFalse(detector._accepts("stop"))
+        self.assertFalse(detector._accepts("ana stop"))
+        self.assertTrue(detector._accepts("ana"))
+
+        listener = WakeWordListener(Config(), detector=detector)
+        listener.set_barge_in(True)
+        self.assertTrue(detector._accepts("stop"))
+        self.assertTrue(detector._accepts("ana stop"))
+        listener.set_barge_in(False)
+        self.assertFalse(detector._accepts("stop"))
+
 
 if __name__ == "__main__":
     unittest.main()

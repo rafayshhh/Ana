@@ -190,7 +190,7 @@ class MemoryStore:
                     changed = True
 
             pat_clean = " ".join((pattern_note or "").split()).strip()
-            if pat_clean and pat_clean not in self._patterns:
+            if bump_rapport and pat_clean and pat_clean not in self._patterns:
                 self._patterns.append(pat_clean)
                 self._patterns = self._patterns[-MAX_PATTERNS:]
                 changed = True
@@ -202,7 +202,7 @@ class MemoryStore:
                 changed = True
 
             loop_clean = " ".join((open_loop or "").split()).strip()
-            if loop_clean and loop_clean not in self._open_loops:
+            if bump_rapport and loop_clean and loop_clean not in self._open_loops:
                 self._open_loops.append(loop_clean)
                 self._open_loops = self._open_loops[-MAX_OPEN_LOOPS:]
                 changed = True
@@ -257,6 +257,10 @@ class MemoryStore:
     def micro_details(self) -> list[str]:
         with self._lock:
             return list(self._micro_details)
+
+    def moods(self) -> list[dict[str, str]]:
+        with self._lock:
+            return [dict(m) for m in self._moods]
 
     def rapport_level(self) -> int:
         with self._lock:
@@ -316,28 +320,28 @@ class MemoryStore:
                 familiarity = "new" if self._rapport_level < 5 else "familiar" if self._rapport_level < 20 else "deeply close"
                 parts.append(f"Rapport depth: {familiarity} ({self._rapport_level} meaningful turns)")
             if self._facts:
-                parts.append("Known about them:\n" + "\n".join(f"- {f}" for f in self._facts[-10:]))
+                parts.append("Known about them:\n" + "\n".join(f"- {f}" for f in self._facts[-6:]))
             if self._micro_details:
                 parts.append(
-                    "Little things others missed (use subtly to show you truly know them):\n"
-                    + "\n".join(f"- {m}" for m in self._micro_details[-10:])
+                    "Subtle details (use only when naturally relevant):\n"
+                    + "\n".join(f"- {m}" for m in self._micro_details[-4:])
                 )
             if self._people:
                 parts.append(
                     "People in their life:\n"
-                    + "\n".join(f"- {k}: {v}" for k, v in list(self._people.items())[-8:])
+                    + "\n".join(f"- {k}: {v}" for k, v in list(self._people.items())[-6:])
                 )
             if self._patterns:
-                parts.append("Observed patterns:\n" + "\n".join(f"- {p}" for p in self._patterns[-6:]))
+                parts.append("Observed patterns:\n" + "\n".join(f"- {p}" for p in self._patterns[-3:]))
             if self._open_loops:
-                parts.append("Unresolved threads to gently check on when natural:\n" + "\n".join(f"- {o}" for o in self._open_loops[-5:]))
+                parts.append("Open threads:\n" + "\n".join(f"- {o}" for o in self._open_loops[-3:]))
             if self._moods:
                 last_mood = self._moods[-1]
                 parts.append(f"Recent emotional baseline: {last_mood['emotion']} ({last_mood['time']})")
             if self._history:
                 turns = "\n".join(
                     f"{entry['role'].capitalize()}: {entry['text']}"
-                    for entry in list(self._history)[-14:]
+                    for entry in list(self._history)[-12:]
                 )
                 parts.append(f"Current conversation:\n{turns}")
             if self._interrupted_last_turn:
@@ -396,6 +400,73 @@ class MemoryStore:
         with self._lock:
             if 0 <= index < len(self._open_loops):
                 self._open_loops.pop(index)
+                self._save()
+                return True
+        return False
+
+    def update_open_loop(self, index: int, new_text: str) -> bool:
+        clean = " ".join((new_text or "").split()).strip()
+        if not clean:
+            return False
+        with self._lock:
+            if 0 <= index < len(self._open_loops):
+                self._open_loops[index] = clean
+                self._save()
+                return True
+        return False
+
+    def update_micro_detail(self, index: int, new_text: str) -> bool:
+        clean = " ".join((new_text or "").split()).strip()
+        if not clean:
+            return False
+        with self._lock:
+            if 0 <= index < len(self._micro_details):
+                self._micro_details[index] = clean
+                self._save()
+                return True
+        return False
+
+    def delete_micro_detail(self, index: int) -> bool:
+        with self._lock:
+            if 0 <= index < len(self._micro_details):
+                self._micro_details.pop(index)
+                self._save()
+                return True
+        return False
+
+    def update_person(self, name: str, relation: str) -> bool:
+        n_clean = " ".join((name or "").split()).strip()
+        r_clean = " ".join((relation or "").split()).strip()
+        if not n_clean or not r_clean:
+            return False
+        with self._lock:
+            self._people[n_clean] = r_clean
+            self._save()
+            return True
+
+    def update_pattern(self, index: int, new_text: str) -> bool:
+        clean = " ".join((new_text or "").split()).strip()
+        if not clean:
+            return False
+        with self._lock:
+            if 0 <= index < len(self._patterns):
+                self._patterns[index] = clean
+                self._save()
+                return True
+        return False
+
+    def delete_pattern(self, index: int) -> bool:
+        with self._lock:
+            if 0 <= index < len(self._patterns):
+                self._patterns.pop(index)
+                self._save()
+                return True
+        return False
+
+    def delete_mood(self, index: int) -> bool:
+        with self._lock:
+            if 0 <= index < len(self._moods):
+                self._moods.pop(index)
                 self._save()
                 return True
         return False

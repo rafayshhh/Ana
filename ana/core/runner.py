@@ -25,6 +25,7 @@ class TurnOutcome:
 
     response: BrainResponse
     action_result: ActionResult | None = None
+    background: bool = False
 
 
 class _CommandTask(QRunnable):
@@ -36,6 +37,7 @@ class _CommandTask(QRunnable):
         input_mode: str = "voice",
         skip_memory: bool = False,
         image_bytes: bytes | None = None,
+        background: bool = False,
     ) -> None:
         super().__init__()
         self._runner = runner
@@ -43,6 +45,7 @@ class _CommandTask(QRunnable):
         self._input_mode = input_mode
         self._skip_memory = skip_memory
         self._image_bytes = image_bytes
+        self._background = background
 
     def run(self) -> None:
         outcome = self._runner.execute_turn(
@@ -50,6 +53,7 @@ class _CommandTask(QRunnable):
             input_mode=self._input_mode,
             skip_memory=self._skip_memory,
             image_bytes=self._image_bytes,
+            background=self._background,
         )
         self._runner.task_finished.emit(outcome)
 
@@ -85,6 +89,7 @@ class CommandRunner(QObject):
         input_mode: str = "voice",
         skip_memory: bool = False,
         image_bytes: bytes | None = None,
+        background: bool = False,
     ) -> None:
         self._pool.start(
             _CommandTask(
@@ -93,6 +98,7 @@ class CommandRunner(QObject):
                 input_mode=input_mode,
                 skip_memory=skip_memory,
                 image_bytes=image_bytes,
+                background=background,
             )
         )
 
@@ -111,6 +117,7 @@ class CommandRunner(QObject):
         input_mode: str = "voice",
         skip_memory: bool = False,
         image_bytes: bytes | None = None,
+        background: bool = False,
     ) -> TurnOutcome:
         """Process one conversational or action turn. Never raises."""
         if self.context.config.stt.log_transcripts:
@@ -124,6 +131,7 @@ class CommandRunner(QObject):
                 input_mode=input_mode,
                 skip_memory=skip_memory,
                 image_bytes=image_bytes,
+                allow_empty_reply=background,
             )
         except Exception as exc:  # noqa: BLE001
             log.error("pipeline brain error: %s: %s", type(exc).__name__, exc)
@@ -136,15 +144,16 @@ class CommandRunner(QObject):
                 raw=text,
                 source="error",
             )
-            return TurnOutcome(fallback, ActionResult.failure(DID_NOT_GET_THAT))
+            return TurnOutcome(fallback, ActionResult.failure(DID_NOT_GET_THAT), background=background)
 
         if response.action in {"chat", "sleep", "open_dashboard", "start_dictation", "stop_dictation"}:
-            return TurnOutcome(response, None)
+            return TurnOutcome(response, None, background=background)
 
         if response.action == UNKNOWN:
             return TurnOutcome(
                 response,
                 ActionResult.failure(response.reply or DID_NOT_GET_THAT),
+                background=background,
             )
 
         requires_arg = response.action not in {
@@ -163,6 +172,8 @@ class CommandRunner(QObject):
             "open_terminal",
             "system_status",
             "system_specs",
+            "storage_health",
+            "temperatures",
             "forensic_inspect",
             "paste_text",
         }
@@ -170,30 +181,50 @@ class CommandRunner(QObject):
             return TurnOutcome(
                 response,
                 ActionResult.failure(response.reply or DID_NOT_GET_THAT),
+                background=background,
             )
 
         import time
 
-        t0 = time.monotonic()
-        log.info("Running %s(%r) from %s", response.action, response.argument, response.source)
-        result = run_action(response.action, response.argument, self.context)
-        elapsed_ms = int((time.monotonic() - t0) * 1000)
-        self.brain.history_db.log_task(
-            response.action,
-            response.argument,
-            ok=result.ok,
-            summary=result.message,
-            duration_ms=elapsed_ms,
-        )
-        if result.ok and isinstance(result.plan, dict) and result.plan.get("undo_kind"):
-            self.timeline.record(
-                response.action,
-                response.argument,
-                undo_kind=str(result.plan["undo_kind"]),
-                undo_data=result.plan,
+        results: list[ActionResult] = []
+        actions_to_run: list[tuple[str, str]] = [(response.action, response.argument)]
+        if getattr(response, "extra_actions", ()):
+            actions_to_run.extend(response.extra_actions)
+
+        for act_name, act_arg in actions_to_run:
+            t0 = time.monotonic()
+            log.info("Running %s(%r) from %s", act_name, act_arg, response.source)
+            res = run_action(act_name, act_arg, self.context)
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            self.brain.history_db.log_task(
+                act_name,
+                act_arg,
+                ok=res.ok,
+                summary=res.message,
+                duration_ms=elapsed_ms,
             )
-        log.info("pipeline result: ok=%s message=%r", result.ok, result.message)
-        return TurnOutcome(response, result)
+            if res.ok and isinstance(res.plan, dict) and res.plan.get("undo_kind"):
+                self.timeline.record(
+                    act_name,
+                    act_arg,
+                    undo_kind=str(res.plan["undo_kind"]),
+                    undo_data=res.plan,
+                )
+            log.info("pipeline result: ok=%s message=%r", res.ok, res.message)
+            results.append(res)
+
+        if len(results) == 1:
+            return TurnOutcome(response, results[0], background=background)
+
+        combined_ok = all(r.ok for r in results)
+        combined_msg = "\n".join(r.message for r in results if r.message)
+        combined_files = [f for r in results for f in r.files]
+        last_plan = next((r.plan for r in reversed(results) if r.plan is not None), None)
+        return TurnOutcome(
+            response,
+            ActionResult(combined_ok, combined_msg, combined_files, last_plan),
+            background=background,
+        )
 
     def wait_for_done(self, timeout_ms: int = 15000) -> bool:
         return self._pool.waitForDone(timeout_ms)

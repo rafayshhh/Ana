@@ -51,6 +51,9 @@ class WakeWordDetector(ABC):
     def process(self, frame: np.ndarray) -> bool:
         """Feed one frame of int16 mono audio. True means the wake word fired."""
 
+    def set_barge_in(self, active: bool) -> None:
+        """Enable or disable barge-in-only phrases such as 'stop'."""
+
     def reset(self) -> None:
         """Forget any partially heard phrase."""
 
@@ -65,6 +68,7 @@ class VoskWakeWordDetector(WakeWordDetector):
         self._settings = settings
         self._voice = voice
         self._recognizer = None
+        self._barge_in = False
         self._variants = tuple(v.strip().lower() for v in settings.variants if v.strip())
         # Higher sensitivity means we accept a less confident match.
         self._min_confidence = min(0.95, max(0.05, 1.0 - settings.sensitivity))
@@ -119,8 +123,13 @@ class VoskWakeWordDetector(WakeWordDetector):
             return True
         return False
 
+    def set_barge_in(self, active: bool) -> None:
+        self._barge_in = bool(active)
+
     def _accepts(self, text: str) -> bool:
-        if text in self._variants or text in {"stop", "ana stop"}:
+        if text in self._variants:
+            return True
+        if self._barge_in and text in {"stop", "ana stop"}:
             return True
         head, _, rest = text.partition(" ")
         return bool(rest) and head in LEAD_INS and rest in self._variants

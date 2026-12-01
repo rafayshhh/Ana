@@ -116,6 +116,8 @@ class WakeWordListener(QObject):
     def set_barge_in(self, active: bool) -> None:
         """When True, detections emit `barge_in_detected` instead of `detected`."""
         self._barge_in = active
+        if hasattr(self._detector, "set_barge_in"):
+            self._detector.set_barge_in(active)
 
     def stop(self) -> None:
         self._stop.set()

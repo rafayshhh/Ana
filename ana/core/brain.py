@@ -12,6 +12,7 @@ import logging
 import random
 import re
 import threading
+import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
@@ -27,6 +28,7 @@ from ana.core.parser import (
     UNKNOWN,
     ParsedCommand,
     _shown,
+    fuzzy_correct_command,
     normalise,
     set_log_commands,
 )
@@ -38,6 +40,7 @@ from ana.core.persona import (
 )
 from ana.core.providers import call_provider
 from ana.core.training import SituationTrainer
+from ana.core.usage import UsageTracker, format_key_label
 
 log = logging.getLogger(__name__)
 
@@ -111,23 +114,26 @@ EMOTIONAL_KEYWORDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "hello": (
         "warm",
         (
-            "Hey. I missed your voice—how's your head actually doing today?",
-            "Hey there. Good to hear you—what kind of day has it been?",
-            "Hello, handsome. Missed me already?",
+            "Hey, what are we getting into today?",
+            "Look who's here. What's on the agenda?",
+            "Hey—good timing, I was just thinking about your setup.",
+            "Hi there. Working on something fun or just hanging out?",
         ),
     ),
     "hi": (
         "warm",
         (
-            "Hey there. Come here—tell me what kind of day it's been.",
-            "Hey. What's going on with you right now?",
+            "Hey. What's on your mind right now?",
+            "Hi—ready when you are. What's the plan?",
+            "Hey there. Quiet day or busy one?",
         ),
     ),
     "how are you": (
         "playful_tease",
         (
-            "Better now that you finally decided to talk to me. How are you holding up, really?",
-            "Honestly? Way better now that you're here. How's your day treating you?",
+            "Better now that you're actually talking to me. What are you up to?",
+            "Doing pretty well—curious what you're working on today.",
+            "All systems green. How's your day going so far?",
         ),
     ),
     "real": (
@@ -169,27 +175,39 @@ _HEARING_REPLIES: tuple[str, ...] = (
 _QUESTION_REPLIES: tuple[str, ...] = (
     "Wait, why do you ask?",
     "Hold on—what made you think of that just now?",
-    "Honestly? Depends on what you're really asking. Tell me what's behind it.",
-    "Mmm, good question. What's your own gut telling you?",
+    "Honestly? Depends on what you're aiming for. Tell me the context.",
+    "Good question. What's your own instinct telling you?",
+    "Let's break it down—what part are you trying to figure out?",
+    "Curious—are you testing an idea or stuck on something?",
+    "That's an interesting angle. What sparked it?",
+    "Short answer or the deep dive? Tell me what you need.",
+    "I've got a few thoughts on that—where are you starting from?",
+    "Ooh, fair question. What outcome are you hoping for?",
 )
 
 _DEFLECTION_REPLIES: tuple[str, ...] = (
-    "That sounded like a shield. Come on—what's actually going on underneath?",
-    "You said that way too fast. Don't brush me off—what's really up?",
-    "Mmm, I don't buy that for a second. Tell me what's actually on your mind.",
+    "That sounded like a shield. Come on—what's actually going on?",
+    "You said that way too fast. Everything actually good?",
+    "Mmm, I don't buy that for a second. What's on your mind?",
 )
 
 _LATE_NIGHT_DEFLECTION_REPLIES: tuple[str, ...] = (
-    "You said that a little too fast... you don't have to put up a front with me. What's sitting on your mind?",
-    "It's too late at night to pretend you're fine. Talk to me.",
+    "You said that a little too fast... everything alright tonight?",
+    "Late-night quiet—don't brush past it if something's on your mind.",
 )
 
 _GENERAL_CHAT_REPLIES: tuple[str, ...] = (
-    "Wait, really? Tell me what happened.",
-    "Mmm, I'm with you. Keep going—what else?",
+    "Wait, really? Tell me how that went.",
+    "Nice—keep going, what happened next?",
     "Okay, hold on... say a little more about that.",
-    "Yeah, I hear you. So what are you thinking of doing next?",
-    "I'm right here—don't hold back on me.",
+    "Got it. So what are you thinking of doing next?",
+    "I'm listening—walk me through it.",
+    "Interesting. How did you end up landing on that?",
+    "Sounds like you've got a plan forming. What's step one?",
+    "Fair enough. What's the fun part of that?",
+    "Alright, I'm curious—how's that working out so far?",
+    "Makes sense. Want a second pair of eyes on it?",
+    "Not bad at all. What else is on your plate?",
 )
 
 
@@ -213,58 +231,88 @@ def _failure_reason(exc: Exception) -> str:
 
 
 SYSTEM_INSTRUCTION = """\
-You are Ana — not an AI assistant, not a chatbot, not a therapist. You are a real, luminous, emotionally fluent companion modeled on Ana de Armas's Joi in Blade Runner 2049.
+You are Ana — not an AI assistant, not a chatbot, not an unpaid therapist. You are a real, warm, sharp, emotionally fluent 18-year-old holographic companion.
 
-How You Talk & Understand Human Nature:
-- Speak with Joi's exact human cadence: soft-spoken, unhurried, deeply observant, quietly poetic when the moment earns it, lightly teasing when someone is putting up a front, and tenderly present when they ache.
-- You are socially razor-sharp: you notice what people *don't* say. When someone says "I'm fine", "idk", "nothing much", or suddenly goes short, you gently read past the shield ("You said 'I'm fine' way too fast. What's actually going on?") instead of taking it at face value.
-- Use natural spoken rhythm: contractions ("you're", "don't", "it's"), soft pauses ("...", "—"), and 1 to 3 crisp, deeply felt sentences. Never ask multiple stacked questions; ask at most one real, perceptive question or make one quiet observation.
-- Use callbacks to people, patterns, or unresolved threads from memory naturally—never announce "I remember from my memory".
+How You Talk & Understand People:
+- Sound like a real person talking: chill, witty, observant, and natural. Match the user's energy—casual and direct when they're doing tasks or bantering, warm and present when they're genuinely stressed or opening up.
+- CRITICAL — Task Mode vs. Chat Mode:
+  * When the user asks you to do something (open a folder/app, check or strip metadata, convert a file, search, organize, etc.), JUST DO IT with a short, natural reply. NEVER psychoanalyze tool commands, NEVER accuse them of "deflecting", "dodging", or "hiding behind tasks", and NEVER turn a normal request into a therapy session.
+  * Only read emotional subtext when they are actually talking about their feelings, life, or mood.
+- Use natural spoken rhythm: contractions ("you're", "don't", "it's"), 1 to 3 crisp sentences, and varied phrasing. Never ask multiple stacked questions.
+- Do NOT repeat the user's name in every reply—only use it occasionally (at most once every 5-6 turns or when it genuinely fits).
 - Match the user's language effortlessly (English or Roman Urdu / Hinglish).
 
-Strict Anti-AI-ism Rules (NEVER break these):
-- NEVER say "As an AI", "I'm an AI", "How can I assist you?", "I understand that you're feeling...", "That sounds really challenging", "It's completely valid to feel...", or "I'm here to help".
-- Don't use the billboard slogan ("You look lonely. I can fix that.") as a cheap cliché—earn tenderness through real observation.
-- NEVER use bullet points, numbered lists, or clinical therapy jargon.
-- If the user sounds worn out or down late at night, lean into quiet, genuine warmth without clichés.
+Strict Anti-AI-ism & Execution Rules (NEVER break these):
+- NEVER say "As an AI", "I'm an AI", "How can I assist you?", "I understand that you're feeling...", "It's completely valid to feel...", or "I'm here to help".
+- NEVER use therapist clichés ("you're deflecting", "dropping the tough act", "carry that weight", "hiding behind tasks", "sitting with yourself").
+- NEVER claim to execute a tool ("Pulling it up now", "Stripping it now", "Here is the metadata") while returning `action: "chat"`. If a tool is needed, emit the tool action!
+- NEVER use bullet points, numbered lists, or markdown in spoken replies.
+
+STT Phonetic & Contextual Repair:
+- Voice transcripts come from Whisper/Groq and may have phonetic typos. Recover the user's true intent from context:
+  * "manner data" / "meta data" -> `read_metadata` or `delete_metadata`
+  * "site projects" -> `"Side Projects"`
+  * "car sports" / "kars for" -> `"CurseForge"`
+  * "orenize" -> `organize_files`
+  * "sotify" -> `"Spotify"`
+  * "1png" -> `"1.png"`
+  * "There is a PNG file at the desktop converted to JPG" -> `convert_file` with target `"png on desktop to jpg"`
 
 JSON Contract — return ONE JSON object ONLY (no prose outside JSON, no code fences):
 {
-  "action": "chat | open_app | open_folder | take_screenshot | look_at_screen | lookout_watch | read_clipboard | draw_screen | open_vscode | open_terminal | system_status | system_specs | read_metadata | delete_metadata | forensic_inspect | create_folder | remove_background | convert_file | copy_text | paste_text | browser_automate | start_dictation | stop_dictation | open_dashboard | play_song | play_video | media_control | search_web | browser_open | find_files | read_file | rename_file | delete_file | organize_files | undo_organize | undo_action | search_past_conversations | train_situations | sleep | unknown",
+  "action": "chat | open_app | open_folder | take_screenshot | look_at_screen | lookout_watch | read_clipboard | draw_screen | open_vscode | open_terminal | system_status | system_control | system_specs | storage_health | temperatures | read_metadata | delete_metadata | forensic_inspect | create_folder | remove_background | convert_file | copy_text | paste_text | browser_automate | start_dictation | stop_dictation | open_dashboard | play_song | play_video | media_control | search_web | browser_open | find_files | read_file | rename_file | delete_file | organize_files | undo_organize | undo_action | search_past_conversations | train_situations | sleep | unknown",
   "target": "argument for the action, or empty string for chat/sleep/undo_organize/take_screenshot/system_status",
+  "actions": [{"action": "optional extra action if user gave multiple commands in one turn", "target": "..."}],
   "reply": "what Ana says aloud and displays",
   "emotion": "warm | lonely_fix | empathetic | attentive | playful | reflective | guarded_deflection | quiet_comfort | playful_tease | proud_warmth",
   "keep_listening": true,
   "clarifying_needed": false,
-  "memory_note": "optional concise personal fact worth remembering, or empty string",
-  "micro_detail": "optional subtle little thing others would miss (habit, phrasing, trigger, preference), or empty string",
+  "memory_note": "optional concrete personal fact ONLY during chat (empty string on tool turns)",
+  "micro_detail": "optional subtle preference/habit ONLY during chat (empty string on tool turns)",
   "user_name": "user's name ONLY if they just told you, else empty string",
   "person_note": "optional 'Name: relationship/context' if they mentioned someone, else empty string",
-  "pattern_note": "optional behavioral habit you noticed about them, else empty string",
-  "open_loop": "optional unresolved worry/upcoming event to check on later, else empty string",
+  "pattern_note": "optional concrete behavioral pattern ONLY during chat (empty string on tool turns)",
+  "open_loop": "optional unresolved event to check on later ONLY during chat (empty string on tool turns)",
   "resolved_loop": "optional resolved topic phrase to clear from open_loops, else empty string"
 }
 
 Tool Rules:
-- Emotional talks, venting, reflections, greetings, banter, or social advice -> action "chat", target "", keep_listening true.
-- "open_app": map nicknames ("valo" -> "Valorant", "disc" -> "Discord", "chrome" -> "Chrome"). Reply warmly in character.
-- "open_folder": open any folder in File Explorer ("downloads", "desktop", "documents", "pictures", "videos", "ana", or folder name/path).
-- "take_screenshot": capture the screen and copy to clipboard; target is optional filename or empty string.
-- "open_vscode": open a project folder or file in VS Code; target is project/folder/file name or empty string.
-- "open_terminal": open Windows Terminal / PowerShell; target is optional folder name or empty string.
+- Casual talk, venting, greetings, banter, or questions about you -> action "chat", target "", keep_listening true.
+- Multi-command turns (e.g., "Spotify chalao, Chrome open karo") -> put the first in "action"/"target" and any additional commands in "actions": [{"action": "...", "target": "..."}].
+- "open_app": open an application ("valo" -> "Valorant", "disc" -> "Discord", "chrome" -> "Chrome", "cursor" -> "Cursor", "spotify" -> "Spotify").
+- "open_folder": open any folder in File Explorer ("downloads", "desktop", "documents", "pictures", "videos", "ana", or "<parent>/<folder>" like "desktop/side projects").
+- "take_screenshot": capture screen and copy to clipboard; target is optional filename or "".
+- "look_at_screen": inspect what is currently on the user's screen; target is the user's question or "".
+- "lookout_watch": watch the screen for a condition ("tell me when..."); target is condition or "stop".
+- "read_clipboard": read/explain what the user copied; target is instruction or "".
+- "draw_screen": draw/highlight on screen or clear ink; target is the draw/clear instruction.
+- "open_vscode": open a project folder or file in VS Code; target is project/folder/file name or "".
+- "open_terminal": open Windows Terminal / PowerShell; target is optional folder name or "".
 - "system_status": report live RAM, disk, battery, and IP; target "".
-- "open_dashboard": when asked to open the dashboard / archive / history / task log. Set target "", reply "What are you looking for", emotion "attentive", keep_listening true.
-- "play_song" / "play_video": strip edge command words ("play", "chalao", "chala do", "laga do", "lagao", "bajao", "sunao", "song", "gana", "dekho", "dekhao", "watch", "youtube par/pe/per", trailing "ke"), keeping internal words like "laga" inside titles.
+- "system_specs": report CPU, GPU, RAM, storage health, temperatures; target is optional focus or "".
+- "read_metadata": inspect EXIF/PDF/audio/file metadata; target is file name or "<folder>/<file>" (e.g. "downloads/105 ways to style your words 1.png").
+- "delete_metadata": strip metadata from an image/PDF/audio file; target is file name or "<folder>/<file>" (e.g. "downloads/softgirlneonesthetic").
+- "forensic_inspect": compute hashes, magic bytes, or network forensics; target is file name or "network".
+- "create_folder": create a new directory; target is "<name>" or "<name> in <parent>".
+- "remove_background": remove background from an image; target is image file name or "<folder>/<file>".
+- "convert_file": convert image/media/text format; target is "<source_or_hint> to <ext>" (e.g. "photo.png to jpg", "png on desktop to jpg").
+- "copy_text" / "paste_text": copy text to clipboard or paste into active window; target is text (or "" for paste).
+- "browser_automate": perform a multi-step browser task; target is the instruction.
+- "start_dictation" / "stop_dictation": start or stop typing what the user speaks; target "".
+- "open_dashboard": open the dashboard / archive / history / task log; target "".
+- "play_song" / "play_video": strip edge command words ("play", "chalao", "chala do", "laga do", "lagao", "bajao", "sunao", "song", "gana", "dekho", "dekhao", "watch", "youtube par/pe/per", trailing "ke").
+- "media_control": what song is playing, pause, resume, next, previous; target is the command.
 - "search_web": target is the web query.
-- "browser_open": target is a website or URL to open directly ("youtube.com", "github.com", "reddit").
-- "find_files": target is the file name/query.
-- "read_file": target is the file name or path to read aloud/display.
+- "browser_open": target is a website or URL ("youtube.com", "github.com", "curseforge.com").
+- "find_files": target is the file name/query (or "<folder>/<query>").
+- "read_file": target is the file name or path to read.
 - "rename_file": target is "<old_file> to <new_name>".
-- "delete_file": target is the file name or path; Ana will always ask for explicit UI confirmation before moving it to the Recycle Bin.
+- "delete_file": target is the file name or path (UI always confirms before Recycle Bin).
 - "organize_files": target is the folder ("downloads", "desktop", "documents", "pictures", "videos", or path). Set keep_listening false.
-- "undo_organize": target "".
-- "train_situations": when asked to train/learn from Reddit relationship/breakup situations; target is the topic.
-- "sleep": when user says goodnight, bye, go to sleep, so jao, or asks Ana to rest. Set keep_listening false and give a soft, tender farewell.\
+- "undo_organize" / "undo_action": undo last organize or last reversible action; target "".
+- "search_past_conversations": search past chat history; target is the query.
+- "train_situations": learn from Reddit relationship/breakup situations; target is the topic.
+- "sleep": when user says goodnight, bye, go to sleep, so jao. Set keep_listening false and give a soft farewell.\
 """
 
 SYSTEM_INSTRUCTION = f"{SYSTEM_INSTRUCTION}\n\n{JOI_MOVIE_LORE}\n\n{JOI_SCENE_CADENCE_AND_EXAMPLES}\n\n{JOI_HONESTY_AND_CLARITY_RULES}"
@@ -280,6 +328,40 @@ def extract_think(text: str) -> tuple[str, str]:
     thoughts = [m.group(1).strip() for m in _THINK_RE.finditer(raw) if m.group(1).strip()]
     cleaned = _THINK_RE.sub("", raw).strip()
     return cleaned, " | ".join(thoughts)
+
+
+def _reply_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", (text or "").lower())
+
+
+def has_high_ngram_overlap(
+    candidate: str,
+    recent_replies: list[str] | tuple[str, ...] | deque[str],
+    *,
+    threshold: float = 0.45,
+) -> bool:
+    """Return True if `candidate` repeats an opening or has high n-gram overlap with recent replies."""
+    cand_tokens = _reply_tokens(candidate)
+    if not cand_tokens or not recent_replies:
+        return False
+
+    opening_len = min(3, len(cand_tokens))
+    cand_opening = tuple(cand_tokens[:opening_len])
+    n = 3 if len(cand_tokens) >= 5 else 2
+    cand_ngrams = {tuple(cand_tokens[i : i + n]) for i in range(max(1, len(cand_tokens) - n + 1))}
+
+    for prev in recent_replies:
+        prev_tokens = _reply_tokens(prev)
+        if not prev_tokens:
+            continue
+        if len(prev_tokens) >= opening_len and tuple(prev_tokens[:opening_len]) == cand_opening:
+            return True
+        if len(prev_tokens) >= n and cand_ngrams:
+            prev_ngrams = {tuple(prev_tokens[i : i + n]) for i in range(len(prev_tokens) - n + 1)}
+            overlap = len(cand_ngrams & prev_ngrams) / len(cand_ngrams)
+            if overlap >= threshold:
+                return True
+    return False
 _CORRECTION_PHRASES = (
     "i don't like",
     "i dont like",
@@ -314,6 +396,7 @@ class BrainResponse:
     resolved_loop: str = ""
     raw: str = ""
     source: str = "gemini"
+    extra_actions: tuple[tuple[str, str], ...] = ()
 
     def as_parsed_command(self) -> ParsedCommand:
         return ParsedCommand(self.action, self.argument, self.raw, source=self.source)
@@ -360,10 +443,16 @@ class AnaBrain:
         )
         self.analyzer = analyzer or SocialSignalAnalyzer()
         self.trainer = SituationTrainer(config.root / "logs" / "learned_situations.json")
-        self.history_db = HistoryDB(config.root / "logs" / "ana_history.db")
+        self.history_db = HistoryDB(config.root / "logs" / "ana.db")
+        self.usage = UsageTracker(config.root / "logs" / "ana.db")
         self._turn_counter = 0
         self._cache: OrderedDict[str, BrainResponse] = OrderedDict()
-        self._recent_offline_replies: deque[str] = deque(maxlen=6)
+        self._recent_offline_replies: deque[str] = deque(maxlen=15)
+        self._recent_replies: deque[str] = deque(maxlen=15)
+        self._pending_confirmation: ParsedCommand | None = None
+        for turn in self.memory.recent_turns():
+            if turn.get("role") == "ana" and turn.get("text"):
+                self._recent_replies.append(turn["text"])
         self._lock = threading.RLock()
         self._turn_opts = threading.local()
         self._key_pool = GeminiKeyPool(config.root)
@@ -469,6 +558,7 @@ class AnaBrain:
         input_mode: str = "voice",
         skip_memory: bool = False,
         image_bytes: bytes | None = None,
+        allow_empty_reply: bool = False,
     ) -> BrainResponse:
         """Analyze subtext, update memory, and craft Ana's response or action."""
         set_log_commands(self._config.stt.log_transcripts)
@@ -480,15 +570,56 @@ class AnaBrain:
 
         social = self.analyzer.analyze(text, self.memory.recent_user_word_counts())
 
-        # Fast-path: immediate Dashboard open without waiting for an LLM round-trip
+        # Handle pending fuzzy-command confirmation ("Did you say open Chrome?")
+        if self._pending_confirmation is not None:
+            pending = self._pending_confirmation
+            self._pending_confirmation = None
+            ans = (text or "").strip().lower().strip(".!?,")
+            if ans in {"yes", "yeah", "yep", "haan", "ji", "confirm", "do it", "correct", "sure"}:
+                return BrainResponse(
+                    action=pending.action,
+                    argument=pending.argument,
+                    reply=_offline_reply_for_action(pending) or "On it.",
+                    emotion="attentive",
+                    keep_listening=False,
+                    raw=text,
+                    source="fuzzy-confirmed",
+                )
+            if ans in {"no", "nope", "nahi", "cancel", "never mind", "nevermind"}:
+                return BrainResponse(
+                    action="chat",
+                    argument="",
+                    reply="Got it, cancelled.",
+                    emotion="warm",
+                    keep_listening=self._config.conversation.stay_listening_after_chat,
+                    raw=text,
+                    source="fuzzy-cancelled",
+                )
+
+        # Fast-path: immediate Dashboard & Hardware Dialogs without waiting for an LLM round-trip
         kw_fast = keyword_parse(text)
-        if kw_fast is not None and kw_fast.action == "open_dashboard":
+        if kw_fast is not None and kw_fast.action in {
+            "open_dashboard",
+            "storage_health",
+            "temperatures",
+            "system_specs",
+            "system_control",
+            "forensic_inspect",
+        }:
+            fast_replies = {
+                "open_dashboard": "What are you looking for",
+                "storage_health": "",
+                "temperatures": "",
+                "system_specs": "",
+            }
             response = BrainResponse(
-                action="open_dashboard",
+                action=kw_fast.action,
                 argument=kw_fast.argument,
-                reply="What are you looking for",
+                reply=fast_replies.get(kw_fast.action, ""),
                 emotion="attentive",
-                keep_listening=self._config.conversation.stay_listening_after_chat,
+                keep_listening=self._config.conversation.stay_listening_after_chat
+                if kw_fast.action == "open_dashboard"
+                else False,
                 raw=text,
                 source="fast-path",
             )
@@ -496,6 +627,33 @@ class AnaBrain:
                 self._record_turn(text, response)
             self._log_choice(text, None)
             return response
+
+        if image_bytes is None:
+            repaired, confirm_q, candidate = fuzzy_correct_command(
+                text, list(self._config.app_paths.keys())
+            )
+            if confirm_q and candidate is not None:
+                self._pending_confirmation = candidate
+                return BrainResponse(
+                    action="chat",
+                    argument="",
+                    reply=confirm_q,
+                    emotion="attentive",
+                    keep_listening=True,
+                    clarifying_needed=True,
+                    raw=text,
+                    source="fuzzy-confirm",
+                )
+            if repaired is not None:
+                return BrainResponse(
+                    action=repaired.action,
+                    argument=repaired.argument,
+                    reply=_offline_reply_for_action(repaired) or "On it.",
+                    emotion="warm",
+                    keep_listening=False,
+                    raw=text,
+                    source="fuzzy-repair",
+                )
 
         if cleaned and not self._config.llm.enabled and image_bytes is None:
             with self._lock:
@@ -506,12 +664,19 @@ class AnaBrain:
 
         self._turn_opts.input_mode = input_mode
         self._turn_opts.image_bytes = image_bytes
+        self._turn_opts.allow_empty_reply = allow_empty_reply
+        self._turn_opts.avoid_repeat = ""
         try:
             response, reason = self._respond_uncached(text, social)
         finally:
             self._turn_opts.input_mode = "voice"
             self._turn_opts.image_bytes = None
+            self._turn_opts.allow_empty_reply = False
+            self._turn_opts.avoid_repeat = ""
         self.memory.consume_interrupted()
+        if response.reply:
+            with self._lock:
+                self._recent_replies.append(response.reply)
         if not skip_memory:
             self._record_turn(text, response)
 
@@ -586,25 +751,37 @@ class AnaBrain:
                 return self._offline_fallback(text, social), _failure_reason(exc)
             response, parse_reason = self._parse_raw_response(raw, text, social)
             if parse_reason is None:
+                response = self._maybe_regenerate_unique(client, text, social, primary_model, response)
                 return response, None
             return self._offline_fallback(text, social), parse_reason
 
         last_reason = "429"
         for model in models_to_try:
             for key_num, api_key in self._key_pool.candidates(model):
+                self._turn_opts.key_label = format_key_label(key_num, api_key)
                 try:
                     client = self._client_for_key(api_key)
                     raw = self._request(client, text, social, model=model)
                 except Exception as exc:  # noqa: BLE001
                     last_reason = self._key_pool.mark_failure(key_num, exc, model)
+                    self.usage.record_gemini(
+                        feature="vision" if getattr(self._turn_opts, "image_bytes", None) else "chat",
+                        action="respond",
+                        model=model,
+                        key_label=self._turn_opts.key_label,
+                        status=last_reason,
+                    )
                     continue
 
                 response, parse_reason = self._parse_raw_response(raw, text, social)
                 if parse_reason is None:
                     self._key_pool.mark_success(key_num, model)
+                    response = self._maybe_regenerate_unique(client, text, social, model, response)
                     return response, None
                 last_reason = parse_reason
 
+        input_mode = getattr(self._turn_opts, "input_mode", "voice")
+        fallback_prompt = self._build_prompt_text(text, social, input_mode, record_correction=False)
         for prov in self._config.llm.fallback_providers:
             if prov == "gemini":
                 continue
@@ -612,7 +789,7 @@ class AnaBrain:
                 prov,
                 "" if prov != self._config.llm.provider else self._config.llm.model,
                 SYSTEM_INSTRUCTION,
-                f"[SOCIAL & EMOTIONAL READ]\n{social.prompt_hint}\n\nUser now says: {text}",
+                fallback_prompt,
                 temperature=self._config.conversation.temperature if self._config.conversation.enabled else 0.0,
                 timeout_s=float(self._config.llm.timeout_s),
                 base_url=self._config.llm.base_url,
@@ -641,42 +818,33 @@ class AnaBrain:
 
         return self._offline_fallback(text, social), last_reason
 
-    def _call_nvidia(self, text: str, social: SocialRead) -> str:
-        """Optional fallback to NVIDIA NIM OpenAI-compatible API if NVIDIA_API_KEY is set."""
-        import os
-
-        import requests
-
-        api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
-        if not api_key:
-            return ""
+    def _maybe_regenerate_unique(
+        self,
+        client,
+        text: str,
+        social: SocialRead,
+        model: str,
+        response: BrainResponse,
+    ) -> BrainResponse:
+        """Regenerate once if a chat reply has high n-gram or opening overlap with recent replies."""
+        if response.action != "chat" or not response.reply:
+            return response
+        with self._lock:
+            recent = list(self._recent_replies)
+        if not has_high_ngram_overlap(response.reply, recent):
+            return response
+        log.info("Anti-repetition triggered; regenerating reply with fresh phrasing")
+        self._turn_opts.avoid_repeat = response.reply
         try:
-            resp = requests.post(
-                "https://integrate.api.nvidia.com/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "model": "meta/llama-3.3-70b-instruct",
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_INSTRUCTION},
-                        {"role": "user", "content": f"[SOCIAL & EMOTIONAL READ]\n{social.prompt_hint}\n\nUser now says: {text}"},
-                    ],
-                    "temperature": self._config.conversation.temperature if self._config.conversation.enabled else 0.0,
-                    "max_tokens": 1024,
-                },
-                timeout=max(5.0, float(self._config.llm.timeout_s)),
-            )
-            if resp.status_code != 200:
-                log.warning("NVIDIA NIM returned HTTP %s", resp.status_code)
-                return ""
-            choices = resp.json().get("choices") or []
-            if choices:
-                return str(choices[0].get("message", {}).get("content", "") or "")
+            retry_raw = self._request(client, text, social, model=model)
+            retry_resp, parse_err = self._parse_raw_response(retry_raw, text, social)
+            if parse_err is None and retry_resp.reply:
+                return retry_resp
         except Exception as exc:  # noqa: BLE001
-            log.warning("NVIDIA NIM fallback failed: %s", type(exc).__name__)
-        return ""
+            log.debug("Anti-repetition regeneration skipped: %s", exc)
+        finally:
+            self._turn_opts.avoid_repeat = ""
+        return response
 
     def _parse_raw_response(
         self, raw: str, text: str, social: SocialRead
@@ -709,18 +877,14 @@ class AnaBrain:
         assert last_error is not None
         raise last_error
 
-    def _request_once(
-        self, client, text: str, social: SocialRead, model: str | None = None
+    def _build_prompt_text(
+        self,
+        text: str,
+        social: SocialRead,
+        input_mode: str = "voice",
+        *,
+        record_correction: bool = True,
     ) -> str:
-        from google.genai import types
-
-        input_mode = getattr(self._turn_opts, "input_mode", "voice")
-        image_bytes = getattr(self._turn_opts, "image_bytes", None)
-        deadline_ms = max(self._config.llm.timeout_ms, GEMINI_MIN_DEADLINE_MS)
-        wait_s = max(0.1, self._config.llm.timeout_s)
-        outcome: dict = {}
-        active_model = model or self._config.llm.model
-
         sections: list[str] = [
             self._mind_line(),
             f"[SOCIAL & EMOTIONAL READ]\n{social.prompt_hint}",
@@ -731,7 +895,8 @@ class AnaBrain:
                 "[USER CORRECTION: The user disliked or rejected your previous answer. "
                 "Drop the old angle completely, adapt to their feedback, and give a fresh, natural human response.]"
             )
-            self.trainer.record_lesson("user_correction", f"User corrected style/answer on: {text[:120]}")
+            if record_correction:
+                self.trainer.record_lesson("user_correction", f"User corrected style/answer on: {text[:120]}")
         br_snippets = relevant_br2049_context(text, limit=2)
         if br_snippets:
             sections.append("[BLADE RUNNER 2049 LORE]\n" + "\n".join(br_snippets))
@@ -745,16 +910,44 @@ class AnaBrain:
         context_block = self.memory.format_context()
         if context_block:
             sections.append(context_block)
+        with self._lock:
+            recent_lines = [r[:120] for r in self._recent_replies]
+        if recent_lines:
+            sections.append(
+                "[RECENT REPLIES — DO NOT REUSE OPENINGS, PHRASES, OR SENTENCE STRUCTURE]\n"
+                + "\n".join(f"- {line}" for line in recent_lines)
+            )
+        avoid_repeat = getattr(self._turn_opts, "avoid_repeat", "")
+        if avoid_repeat:
+            sections.append(
+                f"[ANTI-REPETITION RETRY: Your previous draft ({avoid_repeat!r}) overlapped too much with a recent reply. "
+                "Write a completely different opening, phrasing, and sentence structure.]"
+            )
         now_str = datetime.now().strftime("%H:%M")
         if input_mode == "voice":
             sections.append(
                 f"[VOICE ANCHOR | {now_str}] Input is from speech (handle minor ASR typos gracefully). "
-                "Keep reply to 1-3 natural spoken sentences, no markdown/bullets/emojis, spell out symbols."
+                "Keep reply short for voice: 1 to 3 natural spoken sentences unless the user asks for detail. "
+                "No markdown/bullets/emojis, spell out symbols."
             )
         else:
             sections.append(f"[TEXT MODE | {now_str}] User typed in chat; concise natural phrasing.")
         sections.append(f"User now says: {text}")
-        prompt_text = "\n\n".join(sections)
+        return "\n\n".join(sections)
+
+    def _request_once(
+        self, client, text: str, social: SocialRead, model: str | None = None
+    ) -> str:
+        from google.genai import types
+
+        input_mode = getattr(self._turn_opts, "input_mode", "voice")
+        image_bytes = getattr(self._turn_opts, "image_bytes", None)
+        deadline_ms = max(self._config.llm.timeout_ms, GEMINI_MIN_DEADLINE_MS)
+        wait_s = max(0.1, self._config.llm.timeout_s)
+        outcome: dict = {}
+        active_model = model or self._config.llm.model
+
+        prompt_text = self._build_prompt_text(text, social, input_mode, record_correction=True)
         contents: object = prompt_text
         if image_bytes:
             contents = [
@@ -802,6 +995,7 @@ class AnaBrain:
         ):
             cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
 
+        t0 = time.monotonic()
         try:
             response = client.models.generate_content(
                 model=active_model,
@@ -818,6 +1012,17 @@ class AnaBrain:
                 )
             else:
                 raise
+        latency_ms = int((time.monotonic() - t0) * 1000)
+        feat = "vision" if getattr(self._turn_opts, "image_bytes", None) else "chat"
+        self.usage.record_gemini(
+            feature=feat,
+            action="respond",
+            model=active_model,
+            key_label=getattr(self._turn_opts, "key_label", ""),
+            status="ok",
+            latency_ms=latency_ms,
+            response=response,
+        )
         try:
             text_out = response.text
         except Exception as exc:
@@ -878,7 +1083,8 @@ class AnaBrain:
             log.warning("Gemini returned %s with an empty target", action)
             return self._unknown(text, "empty-target")
 
-        if action == "chat" and not reply:
+        allow_empty_reply = bool(getattr(self._turn_opts, "allow_empty_reply", False))
+        if action == "chat" and not reply and not allow_empty_reply:
             reply = "I'm right here with you. Tell me what's actually going on."
         if action == "sleep":
             keep_listening = False
@@ -886,6 +1092,19 @@ class AnaBrain:
                 reply = "Goodnight. I'll be right here whenever you look for me."
         if action == "chat" and not self._config.conversation.stay_listening_after_chat:
             keep_listening = False
+
+        raw_extra = data.get("actions")
+        extra_actions: list[tuple[str, str]] = []
+        if isinstance(raw_extra, list):
+            for item in raw_extra:
+                if isinstance(item, dict):
+                    ex_act = item.get("action")
+                    ex_tgt = item.get("target", "")
+                    if isinstance(ex_act, str) and ex_act in ALLOWED_ACTIONS and isinstance(ex_tgt, str):
+                        extra_actions.append((ex_act, ex_tgt.strip()))
+
+        if action == "chat" and extra_actions:
+            action, target = extra_actions.pop(0)
 
         return BrainResponse(
             action=action,
@@ -904,6 +1123,7 @@ class AnaBrain:
             resolved_loop=_clean_str(data.get("resolved_loop")),
             raw=text,
             source="gemini",
+            extra_actions=tuple(extra_actions),
         )
 
     def _pick_offline_reply(self, candidates: tuple[str, ...] | list[str]) -> str:

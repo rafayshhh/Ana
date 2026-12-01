@@ -83,7 +83,8 @@ def run_delete(argument: str, ctx: ActionContext) -> ActionResult:
 
             with Image.open(path) as img:
                 clean = Image.new(img.mode, img.size)
-                clean.putdata(list(img.getdata()))
+                pixels = img.get_flattened_data() if hasattr(img, "get_flattened_data") else img.getdata()
+                clean.putdata(list(pixels))
                 clean.save(out_path)
             return ActionResult.success(f"Stripped image metadata -> {out_path.name}")
         except Exception as exc:  # noqa: BLE001

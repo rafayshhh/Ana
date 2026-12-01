@@ -132,6 +132,7 @@ class HistoryDB:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_tasks_ts ON tasks(id DESC)"
             )
+            migrated = self._maybe_migrate_legacy(conn)
             try:
                 conn.execute(
                     """
@@ -155,14 +156,50 @@ class HistoryDB:
                     END
                     """
                 )
-                fts_count = int(conn.execute("SELECT COUNT(*) FROM conversations_fts").fetchone()[0])
-                conv_count = int(conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0])
-                if fts_count == 0 and conv_count > 0:
+                if migrated:
                     conn.execute("INSERT INTO conversations_fts(conversations_fts) VALUES('rebuild')")
                 self._fts_enabled = True
             except sqlite3.OperationalError:
                 self._fts_enabled = False
             conn.commit()
+
+    def _maybe_migrate_legacy(self, conn: sqlite3.Connection) -> bool:
+        """One-time migration from legacy logs/ana_history.db into logs/ana.db."""
+        if self._path.name != "ana.db":
+            return False
+        legacy = self._path.with_name("ana_history.db")
+        if not legacy.is_file():
+            return False
+        conv_count = int(conn.execute("SELECT COUNT(*) FROM conversations").fetchone()[0])
+        task_count = int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
+        if conv_count > 0 or task_count > 0:
+            return False
+        try:
+            old = sqlite3.connect(str(legacy), timeout=3.0)
+            old.row_factory = sqlite3.Row
+            try:
+                for r in old.execute("SELECT timestamp, role, text, emotion, source FROM conversations ORDER BY id ASC"):
+                    conn.execute(
+                        "INSERT INTO conversations (timestamp, role, text, emotion, source) VALUES (?, ?, ?, ?, ?)",
+                        (r["timestamp"], r["role"], r["text"], r["emotion"], r["source"]),
+                    )
+                for r in old.execute("SELECT timestamp, action, target, ok, summary, duration_ms FROM tasks ORDER BY id ASC"):
+                    conn.execute(
+                        "INSERT INTO tasks (timestamp, action, target, ok, summary, duration_ms) VALUES (?, ?, ?, ?, ?, ?)",
+                        (r["timestamp"], r["action"], r["target"], r["ok"], r["summary"], r["duration_ms"]),
+                    )
+                for r in old.execute("SELECT created_at, summary, turn_count FROM session_summaries ORDER BY id ASC"):
+                    conn.execute(
+                        "INSERT INTO session_summaries (created_at, summary, turn_count) VALUES (?, ?, ?)",
+                        (r["created_at"], r["summary"], r["turn_count"]),
+                    )
+            finally:
+                old.close()
+            log.info("Migrated legacy history from %s into %s", legacy, self._path)
+            return True
+        except sqlite3.Error as exc:
+            log.warning("Could not migrate legacy history %s: %s", legacy, exc)
+            return False
 
     def log_turn(
         self,
@@ -340,6 +377,69 @@ class HistoryDB:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT timestamp FROM conversations ORDER BY id DESC LIMIT 1").fetchone()
         return str(row["timestamp"]) if row else ""
+
+    def recent_chronological(self, limit: int = 40) -> list[ConversationRecord]:
+        """Return the latest `limit` conversation turns in chronological order."""
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT id, timestamp, role, text, emotion, source "
+                "FROM conversations ORDER BY id DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        records = [
+            ConversationRecord(
+                id=int(r["id"]),
+                timestamp=str(r["timestamp"]),
+                role=str(r["role"]),
+                text=str(r["text"]),
+                emotion=str(r["emotion"]),
+                source=str(r["source"]),
+            )
+            for r in rows
+        ]
+        records.reverse()
+        return records
+
+    def conversations_by_date(self, query: str = "", limit: int = 300) -> dict[str, list[ConversationRecord]]:
+        """Group conversations by YYYY-MM-DD (using FTS5 when query is provided)."""
+        q = (query or "").strip()
+        records = self.fts_search(q, limit=limit) if q else self.search_conversations("", limit=limit)
+        grouped: dict[str, list[ConversationRecord]] = {}
+        for rec in records:
+            day = rec.timestamp[:10] if len(rec.timestamp) >= 10 else "Unknown"
+            grouped.setdefault(day, []).append(rec)
+        return grouped
+
+    def delete_conversation(self, record_id: int) -> bool:
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM conversations WHERE id = ?", (int(record_id),))
+            conn.commit()
+            return cur.rowcount > 0
+
+    def delete_conversations_for_date(self, date_str: str) -> int:
+        prefix = (date_str or "").strip()
+        if not prefix:
+            return 0
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM conversations WHERE timestamp LIKE ?", (f"{prefix}%",))
+            conn.commit()
+            return int(cur.rowcount)
+
+    def export_markdown(self, query: str = "", limit: int = 500) -> str:
+        """Render archived conversations grouped by date as Markdown."""
+        grouped = self.conversations_by_date(query, limit=limit)
+        if not grouped:
+            return "# Ana Chat History\n\n_No conversations recorded._\n"
+        lines = ["# Ana Chat History", ""]
+        for day in sorted(grouped.keys(), reverse=True):
+            lines.append(f"## {day}")
+            lines.append("")
+            for rec in reversed(grouped[day]):
+                speaker = "You" if rec.role == "user" else "Ana"
+                time_part = rec.timestamp[11:19] if len(rec.timestamp) >= 19 else rec.timestamp
+                lines.append(f"- **{time_part} — {speaker}** _({rec.emotion})_: {rec.text}")
+            lines.append("")
+        return "\n".join(lines)
 
     def clear(self) -> None:
         with self._lock, self._connect() as conn:

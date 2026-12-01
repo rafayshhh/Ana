@@ -14,4 +14,12 @@ dist/
 build/
 logs/
 *.log
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+ana_memory.json
+learned_situations.json
+organize_history.json
+groq_stt_usage.json
 docs/

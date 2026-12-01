@@ -9,9 +9,11 @@ layers react cleanly to `state_changed` without blocking the Qt event loop.
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from enum import Enum, auto
+from pathlib import Path
 
 from PyQt6.QtCore import QObject, QTimer, pyqtSignal
 
@@ -36,10 +38,68 @@ SPRITE_FOR_STATE: dict[State, str] = {
     State.SLEEPING: "idle",
     State.WAKING: "lonely_lean",
     State.LISTENING: "listening",
-    State.WORKING: "reaching",
-    State.SPEAKING: "lonely_lean",
+    State.WORKING: "thinking",
+    State.SPEAKING: "speaking_closed",
     State.DONE: "warm_smile",
 }
+
+
+def load_pose_mappings(hologram_dir: Path) -> tuple[tuple[str, ...], dict[State, str], dict[str, str]]:
+    """Load pose list, state->pose, and emotion->pose mappings from poses.json."""
+    default_poses = (
+        "idle",
+        "listening",
+        "speaking_closed",
+        "speaking_small",
+        "speaking_wide",
+        "speaking_o",
+        "warm_smile",
+        "lonely_lean",
+        "reaching",
+        "thinking",
+        "surprised",
+        "blink",
+    )
+    state_map = dict(SPRITE_FOR_STATE)
+    emotion_map: dict[str, str] = {
+        "lonely_fix": "reaching",
+        "empathetic": "lonely_lean",
+        "quiet_comfort": "lonely_lean",
+        "guarded_deflection": "listening",
+        "playful_tease": "warm_smile",
+        "proud_warmth": "warm_smile",
+        "warm": "warm_smile",
+        "playful": "warm_smile",
+        "attentive": "listening",
+        "reflective": "lonely_lean",
+        "thinking": "thinking",
+        "surprised": "surprised",
+        "error": "surprised",
+    }
+    poses_file = hologram_dir / "poses.json"
+    if not poses_file.is_file():
+        return default_poses, state_map, emotion_map
+    try:
+        raw = json.loads(poses_file.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return default_poses, state_map, emotion_map
+        poses_raw = raw.get("poses")
+        poses = tuple(str(p) for p in poses_raw if str(p).strip()) if isinstance(poses_raw, list) else default_poses
+        states_raw = raw.get("states")
+        if isinstance(states_raw, dict):
+            for st in State:
+                val = states_raw.get(st.name)
+                if isinstance(val, str) and val.strip():
+                    state_map[st] = val.strip()
+        emotions_raw = raw.get("emotions")
+        if isinstance(emotions_raw, dict):
+            for k, v in emotions_raw.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    emotion_map[k.strip()] = v.strip()
+        return poses or default_poses, state_map, emotion_map
+    except Exception:
+        log.exception("Failed to parse %s, using default pose mappings", poses_file)
+        return default_poses, state_map, emotion_map
 
 ALLOWED_TRANSITIONS: dict[State, frozenset[State]] = {
     State.SLEEPING: frozenset({State.WAKING}),

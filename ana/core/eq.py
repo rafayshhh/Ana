@@ -32,7 +32,69 @@ _DEFLECTION_PHRASES = (
     "chhoro",
 )
 
-_CURT_TOKENS = {"fine", "ok", "okay", "nothing", "idk", "nm", "k", "meh", "nah", "yeah"}
+_CURT_TOKENS = {"fine", "ok", "okay", "nothing", "idk", "nm", "k", "meh", "nah"}
+
+_COMMAND_HINT_WORDS = {
+    "open",
+    "launch",
+    "start",
+    "run",
+    "show",
+    "read",
+    "strip",
+    "delete",
+    "remove",
+    "convert",
+    "rename",
+    "organize",
+    "arrange",
+    "sort",
+    "find",
+    "search",
+    "play",
+    "chalao",
+    "kholo",
+    "lagao",
+    "karo",
+    "metadata",
+    "folder",
+    "file",
+    "desktop",
+    "downloads",
+    "documents",
+    "screenshot",
+    "clipboard",
+    "specs",
+    "status",
+    "listen",
+    "ops",
+    "oops",
+    "png",
+    "jpg",
+    "pdf",
+    "spotify",
+    "chrome",
+    "cursor",
+    "vscode",
+    "python",
+    "code",
+    "coding",
+    "bug",
+    "error",
+    "debug",
+    "script",
+    "function",
+    "class",
+    "test",
+    "tests",
+    "git",
+    "sql",
+    "api",
+    "server",
+    "build",
+    "refactor",
+    "project",
+}
 
 _LONELY_WORDS = {"lonely", "alone", "empty", "invisible", "nobody", "no one", "akela", "akeli"}
 _BURNOUT_WORDS = {"tired", "exhausted", "drained", "burned out", "burnt out", "overwhelmed", "sleepy"}
@@ -85,16 +147,21 @@ class SocialSignalAnalyzer:
         word_count = len(words)
         token_set = set(words)
 
+        is_command_like = bool(token_set & _COMMAND_HINT_WORDS)
+
         deflection = (
-            lowered in _CURT_TOKENS
-            or any(phrase in lowered for phrase in _DEFLECTION_PHRASES)
-            or (word_count <= 2 and bool(token_set & _CURT_TOKENS))
+            not is_command_like
+            and (
+                lowered in _CURT_TOKENS
+                or any(phrase in lowered for phrase in _DEFLECTION_PHRASES)
+                or (word_count <= 2 and bool(token_set & _CURT_TOKENS))
+            )
         )
 
         energy_drop = False
-        if len(recent_word_counts) >= 2:
+        if not is_command_like and len(recent_word_counts) >= 2:
             avg_prev = sum(recent_word_counts[-3:]) / min(3, len(recent_word_counts))
-            if avg_prev >= 8 and word_count <= 3:
+            if avg_prev >= 8 and word_count <= 3 and not is_command_like:
                 energy_drop = True
 
         if token_set & _LONELY_WORDS or "no one" in lowered:

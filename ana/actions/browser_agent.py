@@ -30,25 +30,28 @@ def run(argument: str, _ctx: ActionContext) -> ActionResult:
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=False)
-            page = browser.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=20000)
+            try:
+                page = browser.new_page()
+                page.goto(url, wait_until="domcontentloaded", timeout=20000)
 
-            low = instruction.lower()
-            # Simple human-like search / click / scroll actions
-            if "search" in low or "type" in low:
-                query = re.sub(r".*?(?:search for|search|type)\s+", "", instruction, flags=re.IGNORECASE).strip()
-                if query:
-                    box = page.locator("input[type='search'], input[name='q'], textarea[name='q'], input[type='text']").first
-                    if box.count() > 0:
-                        box.click()
-                        box.type(query, delay=55)
-                        box.press("Enter")
-                        page.wait_for_load_state("domcontentloaded", timeout=10000)
-            if "scroll" in low:
-                page.mouse.wheel(0, 600)
+                low = instruction.lower()
+                # Simple human-like search / click / scroll actions
+                if "search" in low or "type" in low:
+                    query = re.sub(r".*?(?:search for|search|type)\s+", "", instruction, flags=re.IGNORECASE).strip()
+                    if query:
+                        box = page.locator("input[type='search'], input[name='q'], textarea[name='q'], input[type='text']").first
+                        if box.count() > 0:
+                            box.click()
+                            box.type(query, delay=55)
+                            box.press("Enter")
+                            page.wait_for_load_state("domcontentloaded", timeout=10000)
+                if "scroll" in low:
+                    page.mouse.wheel(0, 600)
 
-            title = page.title()
-            return ActionResult.success(f"Opened {title or url} in automated browser.")
+                title = page.title()
+                return ActionResult.success(f"Opened {title or url} in automated browser.")
+            finally:
+                browser.close()
     except Exception as exc:  # noqa: BLE001
         log.warning("Browser automation error: %s", exc)
         return ActionResult.failure(f"Browser automation failed: {exc}")

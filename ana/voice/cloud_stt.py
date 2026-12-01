@@ -13,6 +13,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 import wave
 from dataclasses import dataclass
 from datetime import date
@@ -25,6 +26,7 @@ from dotenv import load_dotenv
 from ana.core.config import Config
 from ana.core.keys import GeminiKeyPool
 from ana.core.parser import normalise
+from ana.core.usage import UsageTracker, format_key_label
 from ana.voice.gain import peak_and_rms
 
 log = logging.getLogger(__name__)
@@ -130,6 +132,7 @@ class GroqTranscriber:
     def __init__(self, config: Config) -> None:
         self._config = config
         self._usage_path = config.root / "logs" / "groq_stt_usage.json"
+        self._usage = UsageTracker(config.root / "logs" / "ana.db")
         self._lock = threading.Lock()
         self._session = requests.Session()
         load_dotenv(config.root / ".env")
@@ -148,19 +151,35 @@ class GroqTranscriber:
             return CloudResult(None, "missing-key")
 
         path = self._write_wav(audio, sample_rate)
+        lang_hint = (settings.language_hint or "").strip() or None
+        audio_seconds = float(audio.size) / max(1, int(sample_rate))
+        t0 = time.monotonic()
         try:
-            status, text = self._post(path, key)
-            if status == 200 and text and _has_arabic_script(text):
+            status, text = self._post(path, key, language=lang_hint)
+            if status == 200 and text and _has_arabic_script(text) and lang_hint != "en":
                 log.info("Transcript contains Arabic script, retrying with language en")
                 self._count_request()  # count the retry POST separately
                 status, retry = self._post(path, key, language="en")
                 if status == 200 and retry:
                     text = retry
         except requests.RequestException as exc:
+            self._usage.record_groq_stt(
+                model=settings.model,
+                audio_seconds=audio_seconds,
+                status="error",
+                latency_ms=int((time.monotonic() - t0) * 1000),
+            )
             log.warning("Groq speech failed (%s), using local speech", type(exc).__name__)
             return CloudResult(None, "network")
         finally:
             path.unlink(missing_ok=True)
+
+        self._usage.record_groq_stt(
+            model=settings.model,
+            audio_seconds=audio_seconds,
+            status="ok" if status == 200 else ("429" if status == 429 else f"http-{status}"),
+            latency_ms=int((time.monotonic() - t0) * 1000),
+        )
 
         if status == 429:
             log.warning("Groq speech rate limit hit, using local speech")
@@ -299,6 +318,7 @@ def _romanize(text: str, model: str, root: Path | None = None) -> str | None:
         return None
 
     for key_num, gemini_key in candidates:
+        t0 = time.monotonic()
         try:
             client = _get_romanize_client(gemini_key)
             response = client.models.generate_content(
@@ -315,10 +335,29 @@ def _romanize(text: str, model: str, root: Path | None = None) -> str | None:
             )
             rewritten = (response.text or "").strip()
             pool.mark_success(key_num, model)
+            if root is not None:
+                UsageTracker(root / "logs" / "ana.db").record_gemini(
+                    feature="romanize",
+                    action="hinglish",
+                    model=model,
+                    key_label=format_key_label(key_num, gemini_key),
+                    status="ok",
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    response=response,
+                )
             if rewritten:
                 return rewritten
         except Exception as exc:  # noqa: BLE001
-            pool.mark_failure(key_num, exc, model)
+            reason = pool.mark_failure(key_num, exc, model)
+            if root is not None:
+                UsageTracker(root / "logs" / "ana.db").record_gemini(
+                    feature="romanize",
+                    action="hinglish",
+                    model=model,
+                    key_label=format_key_label(key_num, gemini_key),
+                    status=reason,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                )
     return None
 
 

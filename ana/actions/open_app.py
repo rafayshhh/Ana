@@ -44,6 +44,58 @@ def _resolve_name(name: str, ctx: ActionContext) -> str | None:
     return None
 
 
+def _find_local_program(name: str) -> Path | None:
+    """Search common Windows per-user app install directories (WindowsApps, Programs)."""
+    win_apps = Path(expand(r"%LOCALAPPDATA%\Microsoft\WindowsApps"))
+    if win_apps.is_dir():
+        direct = win_apps / f"{name}.exe"
+        if direct.is_file():
+            return direct
+
+    programs = Path(expand(r"%LOCALAPPDATA%\Programs"))
+    if programs.is_dir():
+        for exe in programs.glob("*/*.exe"):
+            if exe.stem.lower() == name:
+                return exe
+        for exe in programs.glob("*.exe"):
+            if exe.stem.lower() == name:
+                return exe
+    return None
+
+
+def _launch_fallback(name: str, argument: str, ctx: ActionContext) -> ActionResult | None:
+    direct_cmd = shutil.which(name) or shutil.which(f"{name}.exe")
+    if direct_cmd:
+        log.info("Launching %s from PATH: %s", name, direct_cmd)
+        try:
+            subprocess.Popen([direct_cmd])
+            return ActionResult.success(f"Opening {name.title()}")
+        except OSError as exc:
+            return ActionResult.failure(f"Could not launch {name.title()}: {exc}")
+
+    local_exe = _find_local_program(name)
+    if local_exe is not None:
+        log.info("Launching %s from local programs: %s", name, local_exe)
+        try:
+            subprocess.Popen([str(local_exe)], cwd=str(local_exe.parent))
+            return ActionResult.success(f"Opening {local_exe.stem}")
+        except OSError as exc:
+            return ActionResult.failure(f"Could not launch {name.title()}: {exc}")
+
+    shortcut = _find_start_menu_shortcut(name)
+    if shortcut is not None and hasattr(os, "startfile"):
+        log.info("Launching Start Menu shortcut for %s: %s", name, shortcut)
+        try:
+            os.startfile(str(shortcut))
+            return ActionResult.success(f"Opening {shortcut.stem}")
+        except OSError as exc:
+            return ActionResult.failure(f"Could not launch {name.title()}: {exc}")
+
+    if name in browser_open._SHORTCUTS or name.startswith(("http://", "https://")) or ("." in name and " " not in name):
+        return browser_open.run(argument, ctx)
+    return None
+
+
 def run(argument: str, ctx: ActionContext) -> ActionResult:
     name = (argument or "").strip().lower()
     if not name:
@@ -51,27 +103,9 @@ def run(argument: str, ctx: ActionContext) -> ActionResult:
 
     key = _resolve_name(name, ctx)
     if key is None:
-        direct_cmd = shutil.which(name) or shutil.which(f"{name}.exe")
-        if direct_cmd:
-            log.info("Launching %s from PATH: %s", name, direct_cmd)
-            try:
-                subprocess.Popen([direct_cmd])
-                return ActionResult.success(f"Opening {name.title()}")
-            except OSError as exc:
-                return ActionResult.failure(f"Could not launch {name.title()}: {exc}")
-
-        shortcut = _find_start_menu_shortcut(name)
-        if shortcut is not None and hasattr(os, "startfile"):
-            log.info("Launching Start Menu shortcut for %s: %s", name, shortcut)
-            try:
-                os.startfile(str(shortcut))
-                return ActionResult.success(f"Opening {shortcut.stem}")
-            except OSError as exc:
-                return ActionResult.failure(f"Could not launch {name.title()}: {exc}")
-
-        if name in browser_open._SHORTCUTS or name.startswith(("http://", "https://")) or ("." in name and " " not in name):
-            return browser_open.run(argument, ctx)
-
+        fallback = _launch_fallback(name, argument, ctx)
+        if fallback is not None:
+            return fallback
         return ActionResult.failure(f'Could not find "{name}" in app_paths, PATH, or Start Menu.')
 
     command = _as_command(ctx.config.app_paths[key])
@@ -80,13 +114,19 @@ def run(argument: str, ctx: ActionContext) -> ActionResult:
     executable = Path(command[0])
 
     # A bare command name (notepad.exe) is fine if it is on PATH; a full path
-    # has to exist, otherwise point the user at the setting to fix.
+    # has to exist, otherwise try Start Menu / WindowsApps / PATH fallback first.
     if executable.is_absolute() and not executable.exists():
+        fallback = _launch_fallback(name, argument, ctx)
+        if fallback is not None:
+            return fallback
         log.warning("Configured path for %s is missing: %s", key, executable)
         return ActionResult.failure(
             f'{key.title()} path not found:\n{executable}\nFix app_paths."{key}" in config.json'
         )
     if not executable.is_absolute() and shutil.which(command[0]) is None:
+        fallback = _launch_fallback(name, argument, ctx)
+        if fallback is not None:
+            return fallback
         log.warning("Configured command for %s is not on PATH: %s", key, command[0])
         return ActionResult.failure(
             f'Could not find "{command[0]}" on PATH\nFix app_paths."{key}" in config.json'

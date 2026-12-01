@@ -80,10 +80,12 @@ class DialoguePanel(QWidget):
         self._hide_timer.timeout.connect(self.hide)
 
         self._type_timer = QTimer(self)
-        self._type_timer.setInterval(20)
+        self._type_timer.setInterval(55)
         self._type_timer.timeout.connect(self._type_tick)
         self._full_text = ""
-        self._type_idx = 0
+        self._words: list[str] = []
+        self._word_idx = 0
+        self._audio_synced = False
 
         self.resize(self._panel_width, 110)
 
@@ -98,18 +100,22 @@ class DialoguePanel(QWidget):
         *,
         status: str = "PRESENT",
         duration_ms: int | None = None,
+        audio_synced: bool = False,
     ) -> None:
         self._hide_timer.stop()
         self._type_timer.stop()
         self._header.setText(f"ANA • {status}")
         self._full_text = text or ""
-        if len(self._full_text) > 12:
-            self._type_idx = 3
-            self._text.setText(self._full_text[: self._type_idx])
+        self._words = self._full_text.split(" ") if self._full_text else []
+        self._audio_synced = bool(audio_synced and len(self._words) > 1)
+        if len(self._words) > 2:
+            self._word_idx = 1
+            self._text.setText(self._words[0])
             self._resize_to_content(self._full_text)
-            self._type_timer.start()
+            if not self._audio_synced:
+                self._type_timer.start()
         else:
-            self._type_idx = len(self._full_text)
+            self._word_idx = len(self._words)
             self._text.setText(self._full_text)
             self._resize_to_content(self._full_text)
         self._reposition()
@@ -118,13 +124,32 @@ class DialoguePanel(QWidget):
         if duration_ms is not None and duration_ms > 0:
             self._hide_timer.start(duration_ms)
 
+    def sync_audio_progress(self, position_ms: int, duration_ms: int) -> None:
+        """Reveal words in sync with audio playback position."""
+        if not self._words or not self._audio_synced:
+            return
+        if duration_ms <= 0:
+            return
+        frac = max(0.0, min(1.0, float(position_ms) / float(duration_ms)))
+        target = max(1, min(len(self._words), round(frac * len(self._words))))
+        if target > self._word_idx:
+            self._word_idx = target
+            self._text.setText(" ".join(self._words[: self._word_idx]))
+
+    def finish_audio_sync(self) -> None:
+        """Ensure full text is visible when audio finishes or is interrupted."""
+        self._audio_synced = False
+        self._type_timer.stop()
+        if self._full_text and self._word_idx < len(self._words):
+            self._word_idx = len(self._words)
+            self._text.setText(self._full_text)
+
     def _type_tick(self) -> None:
-        if self._type_idx >= len(self._full_text):
+        if self._word_idx >= len(self._words):
             self._type_timer.stop()
             return
-        step = max(2, len(self._full_text) // 45)
-        self._type_idx = min(len(self._full_text), self._type_idx + step)
-        self._text.setText(self._full_text[: self._type_idx])
+        self._word_idx = min(len(self._words), self._word_idx + 1)
+        self._text.setText(" ".join(self._words[: self._word_idx]))
 
     def set_status(self, status: str) -> None:
         self._header.setText(f"ANA • {status}")

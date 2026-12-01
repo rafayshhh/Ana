@@ -461,6 +461,19 @@ class ChatWindow(QWidget):
         bubble = MessageBubble(text, is_user=True, timestamp=ts)
         self._scroll.add_bubble(bubble)
 
+    def load_history(self, records) -> None:
+        """Populate recent persisted messages on startup without typewriter animation."""
+        for rec in records:
+            text = getattr(rec, "text", "") or ""
+            if not text:
+                continue
+            ts_raw = str(getattr(rec, "timestamp", "") or "")
+            ts = ts_raw[11:16] if len(ts_raw) >= 16 else ts_raw
+            role = str(getattr(rec, "role", "user") or "user")
+            emotion = str(getattr(rec, "emotion", "warm") or "warm")
+            bubble = MessageBubble(text, is_user=(role == "user"), emotion=emotion, timestamp=ts)
+            self._scroll.add_bubble(bubble)
+
     def append_ana(self, text: str, emotion: str = "warm") -> None:
         """Stream an Ana reply bubble with live typewriter animation."""
         if not text:

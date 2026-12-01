@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,7 +31,8 @@ _SEPARATORS = str.maketrans({"_": " ", "-": " ", ".": " "})
 
 
 def _normalize_name(value: str) -> str:
-    return " ".join(value.lower().translate(_SEPARATORS).split())
+    norm = " ".join(value.lower().translate(_SEPARATORS).split())
+    return re.sub(r"(\d)(png|jpg|jpeg|webp|pdf|txt|mp3|mp4)\b", r"\1 \2", norm)
 
 
 @dataclass(frozen=True)
@@ -87,16 +89,17 @@ def _dedup_key(path: Path) -> str:
     return os.path.normcase(str(resolved))
 
 
-def search(query: str, ctx: ActionContext) -> list[Path]:
+def search_in_roots(query: str, roots: list[Path], ctx: ActionContext) -> list[Path]:
     settings = ctx.config.search
     needle = query.strip().lower()
-    roots = ctx.config.resolved_search_dirs()
     candidates: list[Candidate] = []
     seen_paths: set[str] = set()
     total_seen = 0
     remaining_budget = MAX_CANDIDATES
 
     for index, root in enumerate(roots):
+        if not root.is_dir():
+            continue
         remaining_roots = len(roots) - index
         root_budget = max(1, remaining_budget // remaining_roots)
         root_seen = 0
@@ -125,6 +128,10 @@ def search(query: str, ctx: ActionContext) -> list[Path]:
     candidates.sort(key=Candidate.sort_key)
     log.info("Found %d matches for %r in %d files", len(candidates), query, total_seen)
     return [c.path for c in candidates[: settings.max_results]]
+
+
+def search(query: str, ctx: ActionContext) -> list[Path]:
+    return search_in_roots(query, ctx.config.resolved_search_dirs(), ctx)
 
 
 def run(argument: str, ctx: ActionContext) -> ActionResult:

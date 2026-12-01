@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from ana.actions import find_files
 from ana.actions.base import ActionContext, ActionResult
+from ana.actions.open_folder import resolve_folder
 from ana.core.config import expand
 
 log = logging.getLogger(__name__)
 
 _MAX_CHARS = 1400
+_IN_FOLDER_RE = re.compile(r"^(.+?)\s+(?:in|on|at|from)\s+(?:the\s+|my\s+)?(.+)$", re.IGNORECASE)
 
 
 def resolve_target_file(query: str, ctx: ActionContext) -> Path | None:
@@ -21,7 +24,32 @@ def resolve_target_file(query: str, ctx: ActionContext) -> Path | None:
     direct = Path(expand(raw))
     if direct.is_file():
         return direct
-    res = find_files.run(raw, ctx)
+
+    # Handle "<folder>/<file>" or "<file> in <folder>" without letting folder name poison fuzzy match.
+    folder_part = ""
+    file_part = raw
+    if "/" in raw or "\\" in raw:
+        sep = "/" if "/" in raw else "\\"
+        head, tail = raw.rsplit(sep, 1)
+        if head.strip() and tail.strip():
+            folder_part = head.strip()
+            file_part = tail.strip()
+    else:
+        m = _IN_FOLDER_RE.match(raw)
+        if m:
+            file_part = m.group(1).strip()
+            folder_part = m.group(2).strip()
+
+    if folder_part:
+        folder_dir = resolve_folder(folder_part, ctx)
+        if folder_dir is not None and folder_dir.is_dir():
+            scoped = find_files.search_in_roots(file_part, [folder_dir], ctx)
+            for match in scoped:
+                if match.is_file():
+                    return match
+            return None
+
+    res = find_files.run(file_part, ctx)
     for m in res.files:
         if m.is_file():
             return m

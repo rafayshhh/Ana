@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import wave
 from collections import OrderedDict
 from pathlib import Path
@@ -32,6 +33,7 @@ from PyQt6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
 from ana.core.config import Config
 from ana.core.keys import GeminiKeyPool
+from ana.core.usage import UsageTracker, format_key_label
 from ana.voice.smart_turn import split_sentences
 
 log = logging.getLogger(__name__)
@@ -52,29 +54,64 @@ EMOTION_CUES: dict[str, str] = {
 }
 
 EDGE_PROSODY: dict[str, tuple[str, str]] = {
-    "lonely_fix": ("-8%", "-2Hz"),
-    "empathetic": ("-5%", "-1Hz"),
-    "quiet_comfort": ("-10%", "-2Hz"),
-    "guarded_deflection": ("-3%", "+0Hz"),
-    "playful_tease": ("+2%", "+2Hz"),
-    "proud_warmth": ("+1%", "+2Hz"),
-    "warm": ("-4%", "+0Hz"),
-    "attentive": ("-2%", "+1Hz"),
-    "playful": ("+2%", "+2Hz"),
-    "reflective": ("-7%", "-1Hz"),
+    "lonely_fix": ("+4%", "-2Hz"),
+    "empathetic": ("+6%", "-1Hz"),
+    "quiet_comfort": ("+4%", "-2Hz"),
+    "guarded_deflection": ("+8%", "+0Hz"),
+    "playful_tease": ("+12%", "+2Hz"),
+    "proud_warmth": ("+11%", "+2Hz"),
+    "warm": ("+10%", "+0Hz"),
+    "attentive": ("+10%", "+1Hz"),
+    "playful": ("+12%", "+2Hz"),
+    "reflective": ("+6%", "-1Hz"),
 }
 
 _MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _BARE_URL = re.compile(r"https?://\S+")
-_MARKDOWN_PREFIX = re.compile(r"^\s{0,3}(?:#{1,6}\s+|>+\s+)", re.MULTILINE)
+_MARKDOWN_PREFIX = re.compile(r"^\s{0,3}(?:#{1,6}\s+|>+\s+|[-*+]\s+|\d+\.\s+)", re.MULTILINE)
+_STAGE_ASTERISK = re.compile(
+    r"(?<!\*)\*(?:smiles?|laughs?|sighs?|chuckles?|giggles?|nods?|winks?|grins?|shrugs?|blushes?|whispers?|pauses?|softly|teases?|clears throat|looks away|leans in)[^*\n]{0,40}\*(?!\*)",
+    re.IGNORECASE,
+)
+_STAGE_PARENS = re.compile(r"\([^()\n]{1,60}\)")
+_STAGE_BRACKETS = re.compile(r"\[[^\[\]\n]{1,60}\]")
 _MARKDOWN_EMPHASIS = re.compile(r"[*_`~]+")
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"
+    "\U00002600-\U000027BF"
+    "\U0000FE00-\U0000FE0F"
+    "\U0000200D"
+    "]+",
+    flags=re.UNICODE,
+)
+
+
+def edge_rate_for_speed(speed: float, emotion: str = "warm") -> str:
+    """Return an edge-tts rate string (e.g. '+10%') derived from tts.speed."""
+    clamped = max(0.75, min(1.75, float(speed or 1.15)))
+    # 1.15 -> +10%, 1.00 -> +0%, 1.30 -> +20%
+    base_pct = round((clamped - 1.0) * (10.0 / 0.15))
+    emo_delta = {
+        "playful_tease": 2,
+        "playful": 2,
+        "proud_warmth": 1,
+        "reflective": -2,
+        "quiet_comfort": -2,
+    }.get(emotion, 0)
+    total = max(-30, min(60, base_pct + emo_delta))
+    return f"{total:+d}%"
 
 
 def clean_for_speech(text: str) -> str:
-    """Strip markdown formatting and URLs so TTS never speaks literal punctuation."""
+    """Strip markdown, URLs, emojis, and stage directions so TTS speaks cleanly."""
     cleaned = _MARKDOWN_LINK.sub(r"\1", text or "")
     cleaned = _BARE_URL.sub("", cleaned)
     cleaned = _MARKDOWN_PREFIX.sub("", cleaned)
+    cleaned = _STAGE_ASTERISK.sub(" ", cleaned)
+    cleaned = _STAGE_PARENS.sub(" ", cleaned)
+    cleaned = _STAGE_BRACKETS.sub(" ", cleaned)
+    cleaned = _EMOJI_RE.sub("", cleaned)
     stripped = _MARKDOWN_EMPHASIS.sub("", cleaned)
     return " ".join(stripped.split()).strip()
 
@@ -95,20 +132,27 @@ class VoiceResponder(QObject):
     finished = pyqtSignal()
     failed = pyqtSignal(str)
     speech_level_changed = pyqtSignal(float)
+    speech_frame_changed = pyqtSignal(float, str)  # normalized_level, mouth_shape
+    playback_progress = pyqtSignal(int, int)  # position_ms, duration_ms
 
     _worker_ready = pyqtSignal(str, object, object, int)  # path, envelope_list, cancel_token, generation
+    _worker_chunk_ready = pyqtSignal(str, object, object, int)  # streamed chunk path, envelope_list, cancel_token, gen
+    _worker_prefetch_ready = pyqtSignal(str, object, object, int, str)  # path, env, token, gen, text
     _worker_failed = pyqtSignal(str, object, int)
 
     def __init__(self, config: Config, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._config = config
         self._key_pool = GeminiKeyPool(config.root)
+        self._usage = UsageTracker(config.root / "logs" / "ana.db")
         self._clients: dict[str, object] = {}
         self._client_lock = threading.Lock()
         self._audio_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
         self._edge_cache: OrderedDict[tuple[str, str], tuple[bytes, list[float]]] = OrderedDict()
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
+        self._prefetch_pool = QThreadPool(self)
+        self._prefetch_pool.setMaxThreadCount(1)
         self._cancel_lock = threading.Lock()
         self._active_cancel: threading.Event | None = None
         self._speech_generation: int = 0
@@ -117,8 +161,11 @@ class VoiceResponder(QObject):
         self._current_file: Path | None = None
         self._current_text: str = ""
         self._sentence_queue: list[tuple[str, str]] = []
-        self._envelope: list[float] = []
-        self._env_fps = 45
+        self._prefetched_queue: list[tuple[Path, list[tuple[float, str]], str]] = []
+        self._prefetch_in_flight: bool = False
+        self._chunk_queue: list[tuple[Path, list[tuple[float, str]]]] = []
+        self._envelope: list[tuple[float, str]] = []
+        self._env_fps = 75
 
         self._output = QAudioOutput(self)
         self._output.setVolume(max(0.0, min(1.0, config.sounds.volume)))
@@ -128,10 +175,12 @@ class VoiceResponder(QObject):
         self._player.errorOccurred.connect(self._on_media_error)
 
         self._level_timer = QTimer(self)
-        self._level_timer.setInterval(22)
+        self._level_timer.setInterval(14)  # ~71 Hz sampling of 75 Hz envelope
         self._level_timer.timeout.connect(self._emit_speech_level)
 
         self._worker_ready.connect(self._play_file)
+        self._worker_chunk_ready.connect(self._on_worker_chunk_ready)
+        self._worker_prefetch_ready.connect(self._on_prefetch_ready)
         self._worker_failed.connect(self._on_synth_failed)
 
     @property
@@ -186,6 +235,19 @@ class VoiceResponder(QObject):
             if self._active_cancel is not None:
                 self._active_cancel.set()
         self._sentence_queue.clear()
+        self._prefetch_in_flight = False
+        for pre_path, _, _ in self._prefetched_queue:
+            try:
+                pre_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._prefetched_queue.clear()
+        for chunk_path, _ in self._chunk_queue:
+            try:
+                chunk_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self._chunk_queue.clear()
         self._player.stop()
         self._cleanup_file()
 
@@ -193,6 +255,7 @@ class VoiceResponder(QObject):
         self._shutting_down = True
         self.stop()
         self._pool.waitForDone(timeout_ms)
+        self._prefetch_pool.waitForDone(timeout_ms)
 
     # Worker synthesis
 
@@ -209,19 +272,20 @@ class VoiceResponder(QObject):
             return
 
         path: Path | None = None
-        edge_envelope: list[float] = []
+        edge_envelope: list[tuple[float, str]] = []
+        gemini_streamed = False
         try:
             provider = self._config.tts.provider
             if provider == "edge":
                 path, edge_envelope = self._synth_edge_with_envelope(text, emotion)
                 if path is None and not token.is_set():
-                    path = self._synth_gemini(text, emotion)
+                    gemini_streamed = self._synth_gemini_stream(text, emotion, token, gen)
             elif provider == "gemini":
-                path = self._synth_gemini(text, emotion)
-                if path is None and not token.is_set():
+                gemini_streamed = self._synth_gemini_stream(text, emotion, token, gen)
+                if not gemini_streamed and not token.is_set():
                     path, edge_envelope = self._synth_edge_with_envelope(text, emotion)
 
-            if path is None and not token.is_set():
+            if not gemini_streamed and path is None and not token.is_set():
                 path = self._synth_sapi(text)
         except Exception as exc:  # noqa: BLE001
             log.warning("Unexpected TTS synthesis error: %s", exc)
@@ -232,6 +296,9 @@ class VoiceResponder(QObject):
         if token.is_set() or self._shutting_down:
             if path is not None:
                 path.unlink(missing_ok=True)
+            return
+
+        if gemini_streamed:
             return
 
         if path is None:
@@ -257,6 +324,130 @@ class VoiceResponder(QObject):
             self._clients[api_key] = client
         return client
 
+    def _synth_gemini_stream(self, text: str, emotion: str, token: threading.Event, gen: int) -> bool:
+        """Stream Gemini TTS PCM chunks and emit playback as soon as the first chunk arrives."""
+        cache_key = (emotion, text.lower())
+        with self._client_lock:
+            cached_pcm = self._audio_cache.get(cache_key)
+            if cached_pcm is not None:
+                self._audio_cache.move_to_end(cache_key)
+                path = _write_pcm_wav(cached_pcm, sample_rate=24000)
+                env = _compute_pcm_envelope(cached_pcm, sample_rate=24000, fps=self._env_fps)
+                self._emit_safe(self._worker_ready, str(path), env, token, gen)
+                return True
+
+        try:
+            from google.genai import types
+        except ImportError:
+            return False
+
+        cue = EMOTION_CUES.get(emotion, EMOTION_CUES["warm"])
+        speed = float(getattr(self._config.tts, "speed", 1.15) or 1.15)
+        pace_hint = (
+            f"Speak at a natural, brisk, conversational pace ({speed:.2f}x) with no long pauses."
+            if speed >= 1.05
+            else "Speak at a natural conversational pace."
+        )
+        prompt = f"{cue}. {pace_hint}: {text}"
+        tts_models: list[str] = []
+        for m in (self._config.tts.model, "gemini-2.5-flash-preview-tts"):
+            if m and m not in tts_models:
+                tts_models.append(m)
+
+        for model_name in tts_models:
+            candidates = self._key_pool.candidates(model_name)
+            if not candidates:
+                continue
+            for key_num, api_key in candidates:
+                t0 = time.monotonic()
+                try:
+                    client = self._client_for_key(api_key)
+                    stream = client.models.generate_content_stream(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_modalities=["AUDIO"],
+                            speech_config=types.SpeechConfig(
+                                voice_config=types.VoiceConfig(
+                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                        voice_name=self._config.tts.voice_name
+                                    )
+                                )
+                            ),
+                            http_options=types.HttpOptions(
+                                timeout=max(10_000, int(self._config.tts.timeout_s * 1000))
+                            ),
+                        ),
+                    )
+                    full_pcm = bytearray()
+                    emitted_first = False
+                    pending_pcm = bytearray()
+                    last_chunk = None
+                    min_first_bytes = 24000 * 2 // 4  # ~250ms of 24kHz 16-bit mono PCM
+                    for chunk in stream:
+                        last_chunk = chunk
+                        if token.is_set() or self._shutting_down:
+                            return True
+                        cands = getattr(chunk, "candidates", None) or []
+                        for cand in cands:
+                            content = getattr(cand, "content", None)
+                            parts = getattr(content, "parts", None) or []
+                            for p in parts:
+                                inline = getattr(p, "inline_data", None)
+                                data = getattr(inline, "data", None) if inline is not None else None
+                                if data:
+                                    full_pcm.extend(data)
+                                    pending_pcm.extend(data)
+                        if not emitted_first and len(pending_pcm) >= min_first_bytes:
+                            pcm_bytes = bytes(pending_pcm)
+                            pending_pcm.clear()
+                            c_path = _write_pcm_wav(pcm_bytes, sample_rate=24000)
+                            c_env = _compute_pcm_envelope(pcm_bytes, sample_rate=24000, fps=self._env_fps)
+                            self._emit_safe(self._worker_ready, str(c_path), c_env, token, gen)
+                            emitted_first = True
+                        elif emitted_first and len(pending_pcm) >= min_first_bytes * 2:
+                            pcm_bytes = bytes(pending_pcm)
+                            pending_pcm.clear()
+                            c_path = _write_pcm_wav(pcm_bytes, sample_rate=24000)
+                            c_env = _compute_pcm_envelope(pcm_bytes, sample_rate=24000, fps=self._env_fps)
+                            self._emit_safe(self._worker_chunk_ready, str(c_path), c_env, token, gen)
+
+                    if pending_pcm and not token.is_set() and not self._shutting_down:
+                        pcm_bytes = bytes(pending_pcm)
+                        c_path = _write_pcm_wav(pcm_bytes, sample_rate=24000)
+                        c_env = _compute_pcm_envelope(pcm_bytes, sample_rate=24000, fps=self._env_fps)
+                        sig = self._worker_chunk_ready if emitted_first else self._worker_ready
+                        self._emit_safe(sig, str(c_path), c_env, token, gen)
+                        emitted_first = True
+
+                    if full_pcm:
+                        self._key_pool.mark_success(key_num, model_name)
+                        self._usage.record_gemini(
+                            feature="tts",
+                            action="speak_stream",
+                            model=model_name,
+                            key_label=format_key_label(key_num, api_key),
+                            status="ok",
+                            latency_ms=int((time.monotonic() - t0) * 1000),
+                            response=last_chunk,
+                        )
+                        if len(text) <= 140:
+                            with self._client_lock:
+                                self._audio_cache[cache_key] = bytes(full_pcm)
+                                while len(self._audio_cache) > 32:
+                                    self._audio_cache.popitem(last=False)
+                        return emitted_first
+                except Exception as exc:  # noqa: BLE001
+                    reason = self._key_pool.mark_failure(key_num, exc, model_name)
+                    self._usage.record_gemini(
+                        feature="tts",
+                        action="speak_stream",
+                        model=model_name,
+                        key_label=format_key_label(key_num, api_key),
+                        status=reason,
+                        latency_ms=int((time.monotonic() - t0) * 1000),
+                    )
+        return False
     def _synth_gemini(self, text: str, emotion: str) -> Path | None:
         cache_key = (emotion, text.lower())
         with self._client_lock:
@@ -271,7 +462,13 @@ class VoiceResponder(QObject):
             return None
 
         cue = EMOTION_CUES.get(emotion, EMOTION_CUES["warm"])
-        prompt = f"{cue}: {text}"
+        speed = float(getattr(self._config.tts, "speed", 1.15) or 1.15)
+        pace_hint = (
+            f"Speak at a natural, brisk, conversational pace ({speed:.2f}x) with no long pauses."
+            if speed >= 1.05
+            else "Speak at a natural conversational pace."
+        )
+        prompt = f"{cue}. {pace_hint}: {text}"
         tts_models: list[str] = []
         for m in (
             self._config.tts.model,
@@ -325,7 +522,7 @@ class VoiceResponder(QObject):
         path, _ = self._synth_edge_with_envelope(text, emotion)
         return path
 
-    def _synth_edge_with_envelope(self, text: str, emotion: str = "warm") -> tuple[Path | None, list[float]]:
+    def _synth_edge_with_envelope(self, text: str, emotion: str = "warm") -> tuple[Path | None, list[tuple[float, str]]]:
         cache_key = (emotion, text.lower())
         with self._client_lock:
             cached = self._edge_cache.get(cache_key)
@@ -338,7 +535,8 @@ class VoiceResponder(QObject):
                 out.write_bytes(audio_bytes)
                 return out, list(env)
 
-        rate, pitch = EDGE_PROSODY.get(emotion, EDGE_PROSODY["warm"])
+        _, pitch = EDGE_PROSODY.get(emotion, EDGE_PROSODY["warm"])
+        rate = edge_rate_for_speed(getattr(self._config.tts, "speed", 1.15), emotion)
         try:
             import asyncio
 
@@ -425,6 +623,74 @@ class VoiceResponder(QObject):
         out.unlink(missing_ok=True)
         return None
 
+    def _maybe_prefetch_next(self) -> None:
+        """Pre-synthesize the next sentence while the current one plays."""
+        if (
+            self._prefetch_in_flight
+            or not self._sentence_queue
+            or self._muted
+            or self._shutting_down
+        ):
+            return
+        with self._cancel_lock:
+            gen = self._speech_generation
+            token = self._active_cancel
+        if token is None or token.is_set():
+            return
+        next_text, next_emo = self._sentence_queue.pop(0)
+        self._prefetch_in_flight = True
+        self._prefetch_pool.start(
+            _SynthJob(lambda: self._synth_prefetch(next_text, next_emo, token, gen))
+        )
+
+    def _synth_prefetch(
+        self, text: str, emotion: str, token: threading.Event, gen: int
+    ) -> None:
+        if token.is_set() or self._shutting_down:
+            return
+        path: Path | None = None
+        env: list[tuple[float, str]] = []
+        try:
+            if self._config.tts.provider == "edge":
+                path, env = self._synth_edge_with_envelope(text, emotion)
+                if path is None and not token.is_set():
+                    path = self._synth_gemini(text, emotion)
+            else:
+                path = self._synth_gemini(text, emotion)
+                if path is None and not token.is_set():
+                    path, env = self._synth_edge_with_envelope(text, emotion)
+            if path is None and not token.is_set():
+                path = self._synth_sapi(text)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Prefetch TTS failed: %s", exc)
+            if path is not None:
+                path.unlink(missing_ok=True)
+            path = None
+
+        if path is None or token.is_set() or self._shutting_down:
+            if path is not None:
+                path.unlink(missing_ok=True)
+            self._emit_safe(self._worker_prefetch_ready, "", [], token, gen, text)
+            return
+
+        if not env and path.suffix.lower() == ".wav":
+            env = _compute_wav_envelope(path, fps=self._env_fps)
+        self._emit_safe(self._worker_prefetch_ready, str(path), env, token, gen, text)
+
+    @pyqtSlot(str, object, object, int, str)
+    def _on_prefetch_ready(
+        self, path_str: str, envelope: object, token: threading.Event, gen: int, text: str
+    ) -> None:
+        self._prefetch_in_flight = False
+        with self._cancel_lock:
+            stale = gen != self._speech_generation
+        if not path_str or stale or token.is_set() or self._shutting_down or self._muted:
+            if path_str:
+                Path(path_str).unlink(missing_ok=True)
+            return
+        env_list = list(envelope) if isinstance(envelope, list) else []
+        self._prefetched_queue.append((Path(path_str), env_list, text))
+
     # UI thread playback
 
     @pyqtSlot(str, object, object, int)
@@ -446,16 +712,38 @@ class VoiceResponder(QObject):
         if self._envelope:
             self._level_timer.start()
         self._player.play()
+        self._maybe_prefetch_next()
+
+    @pyqtSlot(str, object, object, int)
+    def _on_worker_chunk_ready(self, path_str: str, envelope: object, token: threading.Event, gen: int) -> None:
+        path = Path(path_str)
+        with self._cancel_lock:
+            stale = gen != self._speech_generation
+        if stale or token.is_set() or self._shutting_down or self._muted:
+            path.unlink(missing_ok=True)
+            return
+        env_list = list(envelope) if isinstance(envelope, list) else []
+        self._chunk_queue.append((path, env_list))
 
     def _emit_speech_level(self) -> None:
         if not self._envelope:
             return
         pos_ms = max(0, int(self._player.position()))
+        dur_ms = max(0, int(self._player.duration()))
+        self.playback_progress.emit(pos_ms, dur_ms)
         idx = int(pos_ms * self._env_fps / 1000.0)
         if 0 <= idx < len(self._envelope):
-            self.speech_level_changed.emit(self._envelope[idx])
+            item = self._envelope[idx]
+            if isinstance(item, tuple):
+                lvl, shape = float(item[0]), str(item[1])
+            else:
+                lvl = float(item)
+                shape = _mouth_shape_from_rms(lvl)
+            self.speech_level_changed.emit(lvl)
+            self.speech_frame_changed.emit(lvl, shape)
         else:
             self.speech_level_changed.emit(0.0)
+            self.speech_frame_changed.emit(0.0, "closed")
 
     @pyqtSlot(str, object, int)
     def _on_synth_failed(self, message: str, token: threading.Event, gen: int) -> None:
@@ -473,6 +761,26 @@ class VoiceResponder(QObject):
             QMediaPlayer.MediaStatus.InvalidMedia,
         ):
             self._cleanup_file()
+            if self._chunk_queue and not self._muted and not self._shutting_down:
+                next_path, next_env = self._chunk_queue.pop(0)
+                self._current_file = next_path
+                self._envelope = next_env
+                self._player.setSource(QUrl.fromLocalFile(str(next_path)))
+                if self._envelope:
+                    self._level_timer.start()
+                self._player.play()
+                return
+            if self._prefetched_queue and not self._muted and not self._shutting_down:
+                next_path, next_env, next_text = self._prefetched_queue.pop(0)
+                self._current_file = next_path
+                self._current_text = next_text
+                self._envelope = next_env
+                self._player.setSource(QUrl.fromLocalFile(str(next_path)))
+                if self._envelope:
+                    self._level_timer.start()
+                self._player.play()
+                self._maybe_prefetch_next()
+                return
             if self._sentence_queue and not self._muted and not self._shutting_down:
                 next_text, next_emo = self._sentence_queue.pop(0)
                 self._enqueue_utterance(next_text, next_emo)
@@ -488,6 +796,7 @@ class VoiceResponder(QObject):
         self._level_timer.stop()
         self._envelope = []
         self.speech_level_changed.emit(0.0)
+        self.speech_frame_changed.emit(0.0, "closed")
         path = self._current_file
         self._current_file = None
         if path is not None:
@@ -498,8 +807,18 @@ class VoiceResponder(QObject):
                 log.debug("Could not remove temp TTS file %s yet", path)
 
 
-def _envelope_from_word_boundaries(boundaries: list[tuple[float, float]], fps: int = 45) -> list[float]:
-    """Synthesize a smooth 45 FPS 0.0-1.0 speech envelope from Edge TTS WordBoundary timings."""
+def _mouth_shape_from_rms(rms: float) -> str:
+    if rms < 0.08:
+        return "closed"
+    if rms < 0.35:
+        return "small"
+    if rms < 0.68:
+        return "o"
+    return "wide"
+
+
+def _envelope_from_word_boundaries(boundaries: list[tuple[float, float]], fps: int = 75) -> list[tuple[float, str]]:
+    """Synthesize a smooth 75 FPS (level, mouth_shape) envelope from Edge TTS WordBoundary timings."""
     if not boundaries:
         return []
     total_s = max(off + dur for off, dur in boundaries) + 0.1
@@ -512,28 +831,59 @@ def _envelope_from_word_boundaries(boundaries: list[tuple[float, float]], fps: i
         if span > 0:
             t = np.linspace(0.0, np.pi, span, dtype=np.float32)
             env[start:end] = np.maximum(env[start:end], 0.35 + 0.65 * np.sin(t))
-    return [round(float(v), 3) for v in env]
+    return [(round(float(v), 3), _mouth_shape_from_rms(float(v))) for v in env]
 
 
-def _compute_wav_envelope(path: Path, fps: int = 45) -> list[float]:
-    """Extract normalized 0.0-1.0 speech amplitude envelope at `fps`."""
+def _compute_pcm_envelope(pcm_bytes: bytes, sample_rate: int = 24000, fps: int = 75) -> list[tuple[float, str]]:
+    """Extract normalized 0.0-1.0 RMS + 3-band spectral mouth shape at `fps` (60-100 Hz)."""
+    if not pcm_bytes or sample_rate <= 0:
+        return []
+    samples = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+    hop = max(1, int(sample_rate / fps))
+    usable = (samples.size // hop) * hop
+    if usable == 0:
+        return []
+    blocks = samples[:usable].reshape(-1, hop)
+    rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+    peak = float(np.percentile(rms, 95)) if rms.size else 1.0
+    scale = max(peak, 0.04)
+    norm = np.clip(rms / scale, 0.0, 1.0)
+
+    # 3-band FFT formant heuristic per frame (low <650Hz, mid 650-2200Hz, high >2200Hz)
+    freqs = np.fft.rfftfreq(hop, d=1.0 / float(sample_rate))
+    low_mask = freqs < 650.0
+    mid_mask = (freqs >= 650.0) & (freqs < 2200.0)
+    high_mask = freqs >= 2200.0
+
+    spec = np.abs(np.fft.rfft(blocks, axis=1))
+    low_e = spec[:, low_mask].mean(axis=1) if np.any(low_mask) else np.zeros_like(norm)
+    mid_e = spec[:, mid_mask].mean(axis=1) if np.any(mid_mask) else np.zeros_like(norm)
+    high_e = spec[:, high_mask].mean(axis=1) if np.any(high_mask) else np.zeros_like(norm)
+
+    out: list[tuple[float, str]] = []
+    for idx in range(norm.size):
+        lvl = round(float(norm[idx]), 3)
+        if lvl < 0.08:
+            shape = "closed"
+        elif low_e[idx] > mid_e[idx] * 1.45 and lvl > 0.25:
+            shape = "o"
+        elif lvl >= 0.55 or (mid_e[idx] > low_e[idx] and lvl >= 0.35):
+            shape = "wide"
+        elif high_e[idx] > mid_e[idx] and lvl < 0.25:
+            shape = "small"
+        else:
+            shape = "small"
+        out.append((lvl, shape))
+    return out
+
+
+def _compute_wav_envelope(path: Path, fps: int = 75) -> list[tuple[float, str]]:
+    """Extract normalized 0.0-1.0 speech amplitude + mouth-shape envelope at `fps`."""
     try:
         with wave.open(str(path), "rb") as wf:
             rate = wf.getframerate()
             frames = wf.readframes(wf.getnframes())
-        if not frames or rate <= 0:
-            return []
-        samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-        hop = max(1, int(rate / fps))
-        usable = (samples.size // hop) * hop
-        if usable == 0:
-            return []
-        blocks = samples[:usable].reshape(-1, hop)
-        rms = np.sqrt(np.mean(blocks * blocks, axis=1))
-        peak = float(np.percentile(rms, 95)) if rms.size else 1.0
-        scale = max(peak, 0.04)
-        norm = np.clip(rms / scale, 0.0, 1.0)
-        return [round(float(v), 3) for v in norm]
+        return _compute_pcm_envelope(frames, sample_rate=rate, fps=fps)
     except Exception:  # noqa: BLE001
         return []
 
