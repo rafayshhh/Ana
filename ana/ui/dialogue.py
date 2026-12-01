@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PyQt6.QtCore import QRect, Qt, QTimer, pyqtSignal
 from PyQt6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -78,6 +79,12 @@ class DialoguePanel(QWidget):
         self._hide_timer.setSingleShot(True)
         self._hide_timer.timeout.connect(self.hide)
 
+        self._type_timer = QTimer(self)
+        self._type_timer.setInterval(20)
+        self._type_timer.timeout.connect(self._type_tick)
+        self._full_text = ""
+        self._type_idx = 0
+
         self.resize(self._panel_width, 110)
 
     def set_anchor(self, rect: QRect) -> None:
@@ -93,14 +100,31 @@ class DialoguePanel(QWidget):
         duration_ms: int | None = None,
     ) -> None:
         self._hide_timer.stop()
+        self._type_timer.stop()
         self._header.setText(f"ANA • {status}")
-        self._text.setText(text)
-        self._resize_to_content()
+        self._full_text = text or ""
+        if len(self._full_text) > 12:
+            self._type_idx = 3
+            self._text.setText(self._full_text[: self._type_idx])
+            self._resize_to_content(self._full_text)
+            self._type_timer.start()
+        else:
+            self._type_idx = len(self._full_text)
+            self._text.setText(self._full_text)
+            self._resize_to_content(self._full_text)
         self._reposition()
         self.show()
         self.raise_()
         if duration_ms is not None and duration_ms > 0:
             self._hide_timer.start(duration_ms)
+
+    def _type_tick(self) -> None:
+        if self._type_idx >= len(self._full_text):
+            self._type_timer.stop()
+            return
+        step = max(2, len(self._full_text) // 45)
+        self._type_idx = min(len(self._full_text), self._type_idx + step)
+        self._text.setText(self._full_text[: self._type_idx])
 
     def set_status(self, status: str) -> None:
         self._header.setText(f"ANA • {status}")
@@ -109,10 +133,16 @@ class DialoguePanel(QWidget):
         self.hide()
         self.sleep_clicked.emit()
 
-    def _resize_to_content(self) -> None:
+    def _resize_to_content(self, measure_text: str | None = None) -> None:
+        current = self._text.text()
+        if measure_text is not None:
+            self._text.setText(measure_text)
         self._text.setFixedWidth(self._panel_width - 46)
         self._text.adjustSize()
+        self._text.updateGeometry()
         content_h = self._text.sizeHint().height() + 52
+        if measure_text is not None:
+            self._text.setText(current)
         height = max(84, min(self._max_height, content_h))
         self.resize(self._panel_width, height)
 
@@ -121,7 +151,7 @@ class DialoguePanel(QWidget):
             return
         x = self._anchor.left() - self.width() - self.GAP
         y = self._anchor.top() + (self._anchor.height() - self.height()) // 2
-        screen = self.screen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
             area = screen.availableGeometry()
             if x < area.left():

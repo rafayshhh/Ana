@@ -29,6 +29,8 @@ class MemoryStore:
         self._history: deque[dict[str, str]] = deque(maxlen=self._max_turns * 2)
         self._user_word_counts: deque[int] = deque(maxlen=8)
         self._user_name: str = ""
+        self._profile: dict[str, str] = {}
+        self._onboarded: bool = False
         self._facts: list[str] = []
         self._micro_details: list[str] = []
         self._people: dict[str, str] = {}
@@ -36,6 +38,8 @@ class MemoryStore:
         self._open_loops: list[str] = []
         self._moods: list[dict[str, str]] = []
         self._rapport_level: int = 0
+        self._interrupted_last_turn: bool = False
+        self._interrupted_heard: str = ""
         self._load()
 
     def _load(self) -> None:
@@ -46,6 +50,14 @@ class MemoryStore:
             if not isinstance(data, dict):
                 return
             self._user_name = str(data.get("user_name", "") or "").strip()
+            self._onboarded = bool(data.get("onboarded", False))
+            raw_profile = data.get("profile") or {}
+            if isinstance(raw_profile, dict):
+                self._profile = {
+                    str(k).strip(): str(v).strip()
+                    for k, v in raw_profile.items()
+                    if str(k).strip() and str(v).strip()
+                }
             self._rapport_level = int(data.get("rapport_level", 0) or 0)
 
             raw_facts = data.get("facts") or []
@@ -97,6 +109,8 @@ class MemoryStore:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "user_name": self._user_name,
+                "onboarded": self._onboarded,
+                "profile": self._profile,
                 "rapport_level": self._rapport_level,
                 "facts": self._facts,
                 "micro_details": self._micro_details,
@@ -119,6 +133,20 @@ class MemoryStore:
             if role == "user":
                 self._user_word_counts.append(len(cleaned.split()))
             self._save()
+
+    def mark_interrupted(self, heard_text: str = "") -> None:
+        """Note that the user interrupted Ana mid-speech on the previous turn."""
+        with self._lock:
+            self._interrupted_last_turn = True
+            self._interrupted_heard = (heard_text or "").strip()
+
+    def consume_interrupted(self) -> bool:
+        """Return True once if the user interrupted Ana's last spoken reply."""
+        with self._lock:
+            was = self._interrupted_last_turn
+            self._interrupted_last_turn = False
+            self._interrupted_heard = ""
+            return was
 
     def recent_user_word_counts(self) -> list[int]:
         with self._lock:
@@ -238,12 +266,52 @@ class MemoryStore:
         with self._lock:
             return self._user_name
 
+    def is_onboarded(self) -> bool:
+        with self._lock:
+            return self._onboarded
+
+    def profile(self) -> dict[str, str]:
+        with self._lock:
+            return dict(self._profile)
+
+    def set_profile(
+        self,
+        *,
+        name: str = "",
+        age: str = "",
+        country: str = "",
+        location: str = "",
+        parents: str = "",
+        interests: str = "",
+        onboarded: bool = True,
+    ) -> None:
+        with self._lock:
+            if name.strip():
+                self._user_name = name.strip()
+                self._profile["name"] = name.strip()
+            for key, val in (
+                ("age", age),
+                ("country", country),
+                ("location", location),
+                ("parents", parents),
+                ("interests", interests),
+            ):
+                clean = " ".join((val or "").split()).strip()
+                if clean:
+                    self._profile[key] = clean
+            self._onboarded = onboarded
+            self._save()
+
     def format_context(self) -> str:
         """Render structured relationship memory & recent dialogue for AnaBrain."""
         with self._lock:
             parts: list[str] = []
             if self._user_name:
                 parts.append(f"User's name: {self._user_name}")
+            if self._profile:
+                prof_lines = [f"{k}: {v}" for k, v in self._profile.items() if k != "name"]
+                if prof_lines:
+                    parts.append("User profile (use naturally when relevant): " + " | ".join(prof_lines))
             if self._rapport_level > 0:
                 familiarity = "new" if self._rapport_level < 5 else "familiar" if self._rapport_level < 20 else "deeply close"
                 parts.append(f"Rapport depth: {familiarity} ({self._rapport_level} meaningful turns)")
@@ -272,13 +340,73 @@ class MemoryStore:
                     for entry in list(self._history)[-14:]
                 )
                 parts.append(f"Current conversation:\n{turns}")
+            if self._interrupted_last_turn:
+                if self._interrupted_heard:
+                    parts.append(
+                        f'[CONVERSATION CUE: The user interrupted you mid-sentence after hearing: '
+                        f'"{self._interrupted_heard}..." — acknowledge or pivot naturally without repeating.]'
+                    )
+                else:
+                    parts.append(
+                        "[CONVERSATION CUE: The user just interrupted you mid-sentence. "
+                        "Acknowledge or pivot naturally like a human—do not repeat what you were saying.]"
+                    )
             return "\n\n".join(parts)
+
+    def add_fact(self, text: str) -> bool:
+        clean = " ".join((text or "").split()).strip()
+        if not clean:
+            return False
+        with self._lock:
+            if clean in self._facts:
+                return False
+            self._facts.append(clean)
+            self._facts = self._facts[-MAX_PERSISTED_FACTS:]
+            self._save()
+            return True
+
+    def update_fact(self, index: int, new_text: str) -> bool:
+        clean = " ".join((new_text or "").split()).strip()
+        if not clean:
+            return False
+        with self._lock:
+            if 0 <= index < len(self._facts):
+                self._facts[index] = clean
+                self._save()
+                return True
+        return False
+
+    def delete_fact(self, index: int) -> bool:
+        with self._lock:
+            if 0 <= index < len(self._facts):
+                self._facts.pop(index)
+                self._save()
+                return True
+        return False
+
+    def delete_person(self, name: str) -> bool:
+        with self._lock:
+            if name in self._people:
+                self._people.pop(name, None)
+                self._save()
+                return True
+        return False
+
+    def delete_open_loop(self, index: int) -> bool:
+        with self._lock:
+            if 0 <= index < len(self._open_loops):
+                self._open_loops.pop(index)
+                self._save()
+                return True
+        return False
 
     def clear(self) -> None:
         with self._lock:
             self._history.clear()
             self._user_word_counts.clear()
             self._user_name = ""
+            self._profile.clear()
+            self._onboarded = False
             self._facts.clear()
             self._micro_details.clear()
             self._people.clear()
@@ -286,8 +414,11 @@ class MemoryStore:
             self._open_loops.clear()
             self._moods.clear()
             self._rapport_level = 0
+            # Remove the file entirely; a new one will be created on the next remember() call.
             try:
                 if self._path.exists():
                     self._path.unlink()
             except OSError:
-                log.exception("Could not remove memory file %s", self._path)
+                log.warning(
+                    "Could not remove memory file %s — clearing in-memory state only", self._path
+                )

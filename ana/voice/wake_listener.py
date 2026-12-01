@@ -2,8 +2,8 @@
 
 The microphone can only be read by one stream at a time, so this listener and
 the command recorder must take turns: `pause()` closes the stream and
-`resume()` reopens it. FEX pauses it the moment he leaves SLEEPING, which is
-also what stops him hearing his own command being recorded.
+`resume()` reopens it. Ana pauses it the moment she leaves SLEEPING, which is
+also what stops her hearing her own command being recorded.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ class WakeWordListener(QObject):
     """Emits `detected` whenever the wake word is heard while running."""
 
     detected = pyqtSignal()
+    barge_in_detected = pyqtSignal()
     failed = pyqtSignal(str)
 
     def __init__(
@@ -54,7 +55,9 @@ class WakeWordListener(QObject):
         self._stream_closed = threading.Event()
         self._stream_closed.set()
         self._muted = False
+        self._barge_in = False
         self._no_mic = False
+        self._no_mic_until: float = 0.0  # monotonic time after which we retry mic detection
         self._capture_rate = self._detector.sample_rate
         self._capture_samples = self._detector.frame_samples
         self._last_fired = 0.0
@@ -85,7 +88,11 @@ class WakeWordListener(QObject):
         log.info("Wake word thread started")
 
     def resume(self) -> None:
-        """Listen for the wake word (called when FEX goes to sleep)."""
+        """Listen for the wake word (called when Ana goes to sleep)."""
+        # Allow retry if mic previously failed but enough time has passed (hot-plug support).
+        if self._no_mic and self._no_mic_until > 0.0 and time.monotonic() >= self._no_mic_until:
+            self._no_mic = False
+            log.info("Retrying microphone detection for wake word listener")
         if not self.enabled or self._muted or self._no_mic:
             return
         if not self.running:
@@ -106,6 +113,10 @@ class WakeWordListener(QObject):
         if muted:
             self.pause()
 
+    def set_barge_in(self, active: bool) -> None:
+        """When True, detections emit `barge_in_detected` instead of `detected`."""
+        self._barge_in = active
+
     def stop(self) -> None:
         self._stop.set()
         self._active.clear()
@@ -118,20 +129,36 @@ class WakeWordListener(QObject):
 
     def _loop(self) -> None:
         sd = sounddevice()
+        port_audio_err = getattr(sd, "PortAudioError", OSError)
         stream = None
+        speech_tail_until = 0.0
         try:
             while not self._stop.is_set():
                 if not self._active.is_set():
                     stream = self._close(stream)
+                    speech_tail_until = 0.0
                     time.sleep(POLL_S)
                     continue
 
                 if stream is None:
-                    stream = self._open_stream(sd)
+                    try:
+                        stream = self._open_stream(sd)
+                    except (OSError, port_audio_err) as exc:
+                        log.warning("Wake word stream open failed, retrying shortly: %s", exc)
+                        _reset_portaudio(sd)
+                        time.sleep(0.5)
+                        continue
                     if stream is None:
                         return  # no microphone, nothing to wait for
 
-                frame, overflowed = stream.read(self._capture_samples)
+                try:
+                    frame, overflowed = stream.read(self._capture_samples)
+                except (OSError, port_audio_err) as exc:
+                    log.warning("Wake word stream read error, reopening: %s", exc)
+                    stream = self._close(stream)
+                    _reset_portaudio(sd)
+                    time.sleep(0.5)
+                    continue
                 if overflowed:
                     log.debug("Input overflow while waiting for the wake word")
                 if not self._active.is_set():
@@ -141,7 +168,12 @@ class WakeWordListener(QObject):
                     frame.reshape(-1), self._capture_rate, self._detector.sample_rate
                 )
                 gained, stats = self._gain.apply(raw)
-                if self._detector.process(gained) and self._cooldown_passed():
+                min_rms = 0.012 if self._barge_in else 0.004
+                now = time.monotonic()
+                if stats.rms_after >= min_rms:
+                    speech_tail_until = now + 1.2
+                # Keep feeding trailing silence after speech so Vosk finalizes the wake phrase.
+                if now <= speech_tail_until and self._detector.process(gained) and self._cooldown_passed():
                     log.info(
                         "Wake word level before gain peak=%.4f rms=%.4f after peak=%.4f rms=%.4f gain=%.2f",
                         stats.peak_before,
@@ -150,6 +182,7 @@ class WakeWordListener(QObject):
                         stats.rms_after,
                         stats.gain,
                     )
+                    speech_tail_until = 0.0
                     self._fire()
         except Exception as exc:
             log.exception("Wake word listener stopped")
@@ -166,6 +199,7 @@ class WakeWordListener(QObject):
             device = resolve_device(chosen)
         except NoMicrophoneError:
             self._no_mic = True
+            self._no_mic_until = time.monotonic() + 30.0  # retry after 30 s (hot-plug)
             log.warning("No microphone, wake word detection is off")
             self._report("no microphone found, type instead")
             return None
@@ -214,15 +248,21 @@ class WakeWordListener(QObject):
     def _fire(self) -> None:
         if self._stop.is_set():
             return
+        slot = "_emit_barge_in" if self._barge_in else "_emit_detected"
         try:
-            QMetaObject.invokeMethod(self, "_emit_detected", Qt.ConnectionType.QueuedConnection)
+            QMetaObject.invokeMethod(self, slot, Qt.ConnectionType.QueuedConnection)
         except RuntimeError:
             return
 
     @pyqtSlot()
     def _emit_detected(self) -> None:
-        if not self._stop.is_set():
+        if not self._stop.is_set() and self._active.is_set():
             self.detected.emit()
+
+    @pyqtSlot()
+    def _emit_barge_in(self) -> None:
+        if not self._stop.is_set() and self._active.is_set():
+            self.barge_in_detected.emit()
 
     def _report(self, message: str) -> None:
         if self._stop.is_set():
@@ -243,3 +283,13 @@ class WakeWordListener(QObject):
             self._errors.clear()
         for message in messages:
             self.failed.emit(message)
+
+
+def _reset_portaudio(sd) -> None:
+    """Re-initialize PortAudio after a Windows driver/hot-plug error so default mic rebinds."""
+    try:
+        if hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
+            sd._terminate()
+            sd._initialize()
+    except Exception:  # noqa: BLE001
+        log.debug("PortAudio re-init skipped")

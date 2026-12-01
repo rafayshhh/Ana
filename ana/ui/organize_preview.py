@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QRect, Qt, pyqtSignal
 from PyQt6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -98,8 +99,10 @@ class OrganizePreviewWindow(QWidget):
     def _on_apply(self) -> None:
         if self._plan is None:
             return
-        result = apply_plan(self._plan, self._history_path)
-        self._plan = None
+        plan = self._plan
+        self._plan = None          # null out immediately to block double-apply
+        self._apply_btn.setEnabled(False)
+        result = apply_plan(plan, self._history_path)
         self.hide()
         self.action_completed.emit(result.message)
 
@@ -111,7 +114,7 @@ class OrganizePreviewWindow(QWidget):
     def _place_near(self, near: QRect) -> None:
         x = near.left() - self.width() - 12
         y = near.center().y() - self.height() // 2
-        screen = self.screen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
             area = screen.availableGeometry()
             if x < area.left():

@@ -8,3 +8,12 @@ numpy==2.5.4
 keyboard==0.13.5
 python-dotenv==1.2.4
 requests==2.34.2
+edge-tts>=7.0.0
+psutil>=6.0.0
+Pillow>=10.0.0
+pypdf>=4.0.0
+mutagen>=1.47.0
+rembg>=2.0.50
+onnxruntime>=1.18.0
+playwright>=1.45.0
+imageio-ffmpeg>=0.5.1

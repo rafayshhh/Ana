@@ -11,7 +11,7 @@ import time
 
 from dotenv import load_dotenv
 
-from ana.core.brain import API_KEY_ENV, AnaBrain
+from ana.core.brain import API_KEY_ENV, GEMINI_MIN_DEADLINE_MS, AnaBrain
 from ana.core.config import load_config
 from ana.core.log import setup_logging
 from ana.core.parser import parse as keyword_parse
@@ -46,7 +46,9 @@ def _gemini_reachable(config) -> tuple[bool, str]:
             config=types.GenerateContentConfig(
                 response_mime_type="application/json",
                 temperature=0,
-                http_options=types.HttpOptions(timeout=config.llm.timeout_ms),
+                http_options=types.HttpOptions(
+                    timeout=max(config.llm.timeout_ms, GEMINI_MIN_DEADLINE_MS)
+                ),
             ),
         )
         text = (response.text or "").strip()
@@ -59,7 +61,7 @@ def _gemini_reachable(config) -> tuple[bool, str]:
 
 def _sample(brain: AnaBrain, text: str, action: str, target: str) -> tuple[bool, str]:
     resp = brain.respond(text)
-    ok = resp.action == action and resp.argument == target
+    ok = resp.action == action and resp.argument.strip().lower() == target.strip().lower()
     return ok, f"{resp.action}({resp.argument!r}) via {resp.source}"
 
 

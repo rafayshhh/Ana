@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PyQt6.QtCore import QPoint, QRect, Qt, QTimer
 from PyQt6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen, QPolygon
-from PyQt6.QtWidgets import QLabel, QWidget
+from PyQt6.QtWidgets import QApplication, QLabel, QWidget
 
 from ana.ui import theme
 
@@ -43,7 +43,7 @@ class SpeechBubble(QWidget):
         self._hide_timer.start(max(500, duration_ms))
 
     def set_anchor(self, point: QPoint) -> None:
-        """Point is the top-centre of FEX; the bubble sits just above it."""
+        """Point is the top-centre of Ana; the bubble sits just above it."""
         self._anchor = point
         if self.isVisible():
             self._reposition()
@@ -69,7 +69,7 @@ class SpeechBubble(QWidget):
     def _reposition(self) -> None:
         x = self._anchor.x() - self.width() // 2
         y = self._anchor.y() - self.height() - 4
-        screen = self.screen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
             area = screen.availableGeometry()
             x = min(max(x, area.left()), max(area.left(), area.right() - self.width() + 1))

@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 FRAME_MS = 32
 UNKNOWN_TOKEN = "[unk]"  # lets the decoder say "that was not the wake word"
 
-# "hey fex" and "fex" should not both need listing, so these lead-ins are
+# "hey ana" and "ana" should not both need listing, so these lead-ins are
 # stripped before a transcription is compared against the accepted variants.
 LEAD_INS = ("hey", "ok", "okay", "yo", "hi", "hello")
 
@@ -83,7 +83,7 @@ class VoskWakeWordDetector(WakeWordDetector):
 
     def grammar(self) -> str:
         """The only phrases the decoder is allowed to return."""
-        phrases = [*self._variants, UNKNOWN_TOKEN]
+        phrases = [*self._variants, "stop", "ana stop", UNKNOWN_TOKEN]
         return json.dumps(phrases)
 
     def prepare(self) -> None:
@@ -120,7 +120,7 @@ class VoskWakeWordDetector(WakeWordDetector):
         return False
 
     def _accepts(self, text: str) -> bool:
-        if text in self._variants:
+        if text in self._variants or text in {"stop", "ana stop"}:
             return True
         head, _, rest = text.partition(" ")
         return bool(rest) and head in LEAD_INS and rest in self._variants
@@ -143,16 +143,18 @@ class VoskWakeWordDetector(WakeWordDetector):
 
     @staticmethod
     def _confidence(result: dict) -> float:
-        """Lowest per-word confidence, or 1.0 when vosk reports none."""
+        """Lowest per-word confidence, or 0.0 when vosk reports none (treat as no match)."""
         words = result.get("result") or []
         scores = [float(w["conf"]) for w in words if "conf" in w]
-        return min(scores) if scores else 1.0
+        return min(scores) if scores else 0.0
 
     def reset(self) -> None:
         if self._recognizer is not None:
             self._recognizer.Reset()
 
     def close(self) -> None:
+        if self._recognizer is not None:
+            del self._recognizer  # release native KaldiRecognizer resource immediately
         self._recognizer = None
 
 

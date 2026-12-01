@@ -102,11 +102,17 @@ def search(query: str, ctx: ActionContext) -> list[Path]:
         root_seen = 0
         log.debug("Searching %s (budget %d)", root, root_budget)
         for path in _iter_files(root, settings.max_depth):
+            if root_seen >= root_budget:
+                log.warning(
+                    "Hit the %d file scan limit for %s, moving to next folder",
+                    root_budget, root,
+                )
+                break
+            if total_seen >= MAX_CANDIDATES:
+                log.warning("Global scan budget %d exhausted, stopping search", MAX_CANDIDATES)
+                break
             root_seen += 1
             total_seen += 1
-            if root_seen > root_budget:
-                log.warning("Hit the %d file scan limit for %s, moving to next folder", root_budget, root)
-                break
             key = _dedup_key(path)
             if key in seen_paths:
                 continue
@@ -114,7 +120,7 @@ def search(query: str, ctx: ActionContext) -> list[Path]:
             ranked = _rank(path.name, needle, settings.fuzzy_threshold)
             if ranked is not None:
                 candidates.append(Candidate(path, ranked[0], ranked[1]))
-        remaining_budget = max(0, remaining_budget - min(root_seen, root_budget))
+        remaining_budget = max(0, remaining_budget - root_seen)
 
     candidates.sort(key=Candidate.sort_key)
     log.info("Found %d matches for %r in %d files", len(candidates), query, total_seen)

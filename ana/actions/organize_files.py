@@ -133,14 +133,11 @@ def resolve_target_dir(argument: str, ctx: ActionContext) -> Path | None:
         cleaned = "downloads"
 
     lowered = cleaned.lower()
-    mode_suffix = ""
     for suffix in (" by date", " by type"):
         if lowered.endswith(suffix):
             cleaned = cleaned[: -len(suffix)].strip()
             lowered = cleaned.lower()
-            mode_suffix = suffix
-            break
-    _ = mode_suffix
+            break  # strip mode suffix (by date / by type)
 
     for candidate in ctx.config.resolved_search_dirs():
         if candidate.name.lower() == lowered:
@@ -204,8 +201,12 @@ def apply_plan(plan: MovePlan, history_path: Path) -> ActionResult:
     for item in plan.moves:
         if not item.source.exists():
             continue
-        item.destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(item.source), str(item.destination))
+        try:
+            item.destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(item.source), str(item.destination))
+        except OSError as exc:
+            log.warning("Could not move %s -> %s: %s", item.source, item.destination, exc)
+            continue
         moved_pairs.append([str(item.destination), str(item.source)])
 
     if moved_pairs:
@@ -255,9 +256,13 @@ def undo_last(history_path: Path) -> ActionResult:
         src = Path(src_str)
         if not dst.exists():
             continue
-        src.parent.mkdir(parents=True, exist_ok=True)
-        target = _unique_destination(src, set())
-        shutil.move(str(dst), str(target))
+        try:
+            src.parent.mkdir(parents=True, exist_ok=True)
+            target = _unique_destination(src, set())
+            shutil.move(str(dst), str(target))
+        except OSError as exc:
+            log.warning("Could not restore %s -> %s: %s", dst, src, exc)
+            continue
         touched_dirs.add(dst.parent)
         restored += 1
 
@@ -268,7 +273,17 @@ def undo_last(history_path: Path) -> ActionResult:
         except OSError:
             pass
 
-    _save_history(history_path, history)
+    total = len(last.get("moves", []))
+    if restored == total:
+        # All files restored: remove the undo entry.
+        _save_history(history_path, history)
+    elif restored > 0:
+        # Partial restore: keep the entry so the user can retry undo.
+        log.warning("Partial undo: restored %d of %d files; keeping undo entry", restored, total)
+        _save_history(history_path, [*history, last])
+    else:
+        # Nothing moved; put the entry back as-is.
+        _save_history(history_path, [*history, last])
     plural = "file" if restored == 1 else "files"
     return ActionResult.success(f"Restored {restored} {plural} back to their original spots")
 

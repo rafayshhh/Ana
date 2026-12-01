@@ -98,6 +98,11 @@ class StateMachine(QObject):
 
     def wake(self) -> None:
         """Called when Ana's wake word or hotkey is triggered."""
+        if self._state is State.DONE:
+            self._transition(State.SLEEPING)
+        if self._state is not State.SLEEPING:
+            log.debug("Ignoring wake() while in state %s", self._state.name)
+            return
         self._transition(State.WAKING)
 
     def heard_command(self, text: str) -> None:
@@ -108,6 +113,19 @@ class StateMachine(QObject):
         if self._transition(State.WORKING):
             self.command_requested.emit(text)
 
+    def submit_text(self, text: str) -> None:
+        """Submit a typed chat message, waking Ana into LISTENING if needed."""
+        if self._state is State.WORKING:
+            log.debug("Ignoring chat input %r while WORKING", text)
+            return
+        if self._state is State.DONE:
+            self._transition(State.SLEEPING)
+        if self._state is State.SLEEPING:
+            self._transition(State.WAKING)
+        if self._state in {State.WAKING, State.SPEAKING}:
+            self._transition(State.LISTENING)
+        self.heard_command(text)
+
     def begin_speaking(self, keep_listening: bool = False) -> None:
         """Enter SPEAKING while TTS plays, then continue or finish."""
         self._pending_keep_listening = keep_listening
@@ -115,6 +133,11 @@ class StateMachine(QObject):
         if not self._transition(State.SPEAKING):
             return
         self._start_timer(self._max_speaking_hold_ms, self._speaking_timed_out)
+
+    def extend_speaking(self) -> None:
+        """Reset the speaking hold timer once TTS audio playback actually begins."""
+        if self._state is State.SPEAKING:
+            self._start_timer(self._max_speaking_hold_ms, self._speaking_timed_out)
 
     def finish_speaking(self) -> None:
         """Called when Ana finishes speaking aloud."""
@@ -124,6 +147,14 @@ class StateMachine(QObject):
             self._transition(State.LISTENING)
         else:
             self._transition(State.DONE)
+
+    def interrupt_speaking(self) -> bool:
+        """Interrupt Ana mid-speech and immediately listen to the user."""
+        if self._state is not State.SPEAKING:
+            return False
+        self._pending_keep_listening = False
+        self._in_conversation = True
+        return self._transition(State.LISTENING)
 
     def command_finished(self, keep_listening: bool = False) -> None:
         """Called when an action finishes without TTS playback."""

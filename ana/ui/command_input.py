@@ -40,7 +40,7 @@ class CommandInput(QWidget):
         self._anchor = QRect()
 
     def set_anchor(self, rect: QRect) -> None:
-        """Rect is FEX's window geometry; the box sits beside him."""
+        """Rect is Ana's window geometry; the box sits beside her."""
         self._anchor = rect
         self._reposition()
 

@@ -22,17 +22,20 @@
     "scanlines": true,
     "glitch_effects": true,
     "idle_opacity": 0.62,
-    "active_opacity": 0.96
+    "active_opacity": 0.96,
+    "ambient_joi": false,
+    "ambient_min_s": 45,
+    "ambient_max_s": 110
   },
   "audio": {
     "input_device": null,
-    "max_gain": 10,
-    "target_peak": 0.3,
+    "max_gain": 25,
+    "target_peak": 0.42,
     "vad_aggressiveness": 1,
-    "vad_floor": 0.004,
-    "silence_end_seconds": 1.5,
-    "pre_roll_seconds": 0.4,
-    "gate_ratio": 3
+    "vad_floor": 0.002,
+    "silence_end_seconds": 1.4,
+    "pre_roll_seconds": 0.45,
+    "gate_ratio": 1.5
   },
   "voice": {
     "enabled": true,
@@ -40,11 +43,12 @@
     "language": "en-us",
     "sample_rate": 16000,
     "input_device": null,
-    "silence_ms": 1200,
-    "max_record_s": 14,
-    "speech_start_timeout_s": 7,
-    "vad_threshold": 0.02,
+    "silence_ms": 1400,
+    "max_record_s": 25,
+    "speech_start_timeout_s": 8,
+    "vad_threshold": 0.002,
     "hotkey": "f9",
+    "barge_in_enabled": false,
     "_available_input_devices": [
       "0: Microsoft Sound Mapper - Input (MME)",
       "1: Internal Microphone (Conexant I (MME)",
@@ -53,9 +57,7 @@
       "9: Internal Microphone (Conexant ISST Audio) (Windows WASAPI)",
       "10: Microphone Array (Conexant ISST Audio capture) (Windows WDM-KS)",
       "11: Stereo Mix (Conexant ISST Stereo Mix) (Windows WDM-KS)",
-      "14: Input (Conexant ISST Audio output) (Windows WDM-KS)",
-      "16: Headset (@System32\\drivers\\bthhfenum.sys,#2;%1 Hands-Free%0\r\n;(TWS)) (Windows WDM-KS)",
-      "17: Input () (Windows WDM-KS)"
+      "14: Input (Conexant ISST Audio output) (Windows WDM-KS)"
     ],
     "_input_device_help": "null uses the Windows default. Set an index number or part of a device name from _available_input_devices.",
     "_model_help": "vosk-model-small-en-us-0.15 is ~40MB. For better accuracy use vosk-model-en-us-0.22 (~1.8GB). Downloaded automatically on first run to %USERPROFILE%\\.cache\\vosk."
@@ -73,21 +75,21 @@
       "on a",
       "ana please"
     ],
-    "sensitivity": 0.5,
-    "cooldown_s": 2,
+    "sensitivity": 0.6,
+    "cooldown_s": 2.5,
     "_variants_help": "Accepted wake-word matches for Ana. A leading hey/ok/yo is ignored, so 'ana' also matches 'hey ana'.",
     "_sensitivity_help": "0.0 to 1.0. Higher wakes her more easily but risks false triggers; lower demands a clearer match.",
     "_engine_help": "vosk is the only engine built in. The detector interface in ana/voice/wakeword.py is ready for porcupine."
   },
   "stt": {
     "provider": "groq",
-    "model": "whisper-large-v3",
+    "model": "whisper-large-v3-turbo",
     "temperature": 0,
     "silence_peak": 0.003,
     "daily_warn_at": 1800,
     "log_transcripts": true,
     "prompt_phrases": [
-      "Ana, I feel lonely tonight",
+      "Open dashboard Ana",
       "Organize my Downloads",
       "Valorant kholo",
       "Spotify chalao",
@@ -96,11 +98,11 @@
   },
   "tts": {
     "enabled": true,
-    "provider": "gemini",
+    "provider": "edge",
     "model": "gemini-2.5-flash-preview-tts",
     "voice_name": "Aoede",
-    "edge_voice": "en-US-JennyNeural",
-    "timeout_s": 12
+    "edge_voice": "en-US-AvaNeural",
+    "timeout_s": 10
   },
   "sounds": {
     "enabled": true,
@@ -111,13 +113,12 @@
   },
   "llm": {
     "enabled": true,
-    "model": "gemini-3.5-flash",
+    "model": "gemini-flash-lite-latest",
     "fallback_models": [
-      "gemini-3.5-flash-lite",
-      "gemini-flash-latest",
-      "gemini-3.1-pro-preview"
+      "gemini-3-flash-preview",
+      "gemini-3.1-flash-lite-preview"
     ],
-    "timeout_s": 8,
+    "timeout_s": 12,
     "cache_size": 128
   },
   "conversation": {

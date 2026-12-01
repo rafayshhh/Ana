@@ -15,13 +15,24 @@ import sys
 import tempfile
 import threading
 import wave
+from collections import OrderedDict
 from pathlib import Path
 
-from PyQt6.QtCore import QObject, QRunnable, QThreadPool, QUrl, pyqtSignal, pyqtSlot
+import numpy as np
+from PyQt6.QtCore import (
+    QObject,
+    QRunnable,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    pyqtSignal,
+    pyqtSlot,
+)
 from PyQt6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 
 from ana.core.config import Config
 from ana.core.keys import GeminiKeyPool
+from ana.voice.smart_turn import split_sentences
 
 log = logging.getLogger(__name__)
 
@@ -40,12 +51,31 @@ EMOTION_CUES: dict[str, str] = {
     "reflective": "Speak quietly, thoughtfully, with soft poetic calm",
 }
 
+EDGE_PROSODY: dict[str, tuple[str, str]] = {
+    "lonely_fix": ("-8%", "-2Hz"),
+    "empathetic": ("-5%", "-1Hz"),
+    "quiet_comfort": ("-10%", "-2Hz"),
+    "guarded_deflection": ("-3%", "+0Hz"),
+    "playful_tease": ("+2%", "+2Hz"),
+    "proud_warmth": ("+1%", "+2Hz"),
+    "warm": ("-4%", "+0Hz"),
+    "attentive": ("-2%", "+1Hz"),
+    "playful": ("+2%", "+2Hz"),
+    "reflective": ("-7%", "-1Hz"),
+}
+
+_MARKDOWN_LINK = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_BARE_URL = re.compile(r"https?://\S+")
+_MARKDOWN_PREFIX = re.compile(r"^\s{0,3}(?:#{1,6}\s+|>+\s+)", re.MULTILINE)
 _MARKDOWN_EMPHASIS = re.compile(r"[*_`~]+")
 
 
 def clean_for_speech(text: str) -> str:
-    """Strip markdown formatting so TTS never speaks literal punctuation."""
-    stripped = _MARKDOWN_EMPHASIS.sub("", text or "")
+    """Strip markdown formatting and URLs so TTS never speaks literal punctuation."""
+    cleaned = _MARKDOWN_LINK.sub(r"\1", text or "")
+    cleaned = _BARE_URL.sub("", cleaned)
+    cleaned = _MARKDOWN_PREFIX.sub("", cleaned)
+    stripped = _MARKDOWN_EMPHASIS.sub("", cleaned)
     return " ".join(stripped.split()).strip()
 
 
@@ -64,21 +94,31 @@ class VoiceResponder(QObject):
     started = pyqtSignal()
     finished = pyqtSignal()
     failed = pyqtSignal(str)
+    speech_level_changed = pyqtSignal(float)
 
-    _worker_ready = pyqtSignal(str, object)  # path, cancel_token
-    _worker_failed = pyqtSignal(str, object)
+    _worker_ready = pyqtSignal(str, object, object, int)  # path, envelope_list, cancel_token, generation
+    _worker_failed = pyqtSignal(str, object, int)
 
     def __init__(self, config: Config, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._config = config
         self._key_pool = GeminiKeyPool(config.root)
+        self._clients: dict[str, object] = {}
+        self._client_lock = threading.Lock()
+        self._audio_cache: OrderedDict[tuple[str, str], bytes] = OrderedDict()
+        self._edge_cache: OrderedDict[tuple[str, str], tuple[bytes, list[float]]] = OrderedDict()
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(1)
         self._cancel_lock = threading.Lock()
         self._active_cancel: threading.Event | None = None
+        self._speech_generation: int = 0
         self._shutting_down = False
         self._muted = not config.tts.enabled
         self._current_file: Path | None = None
+        self._current_text: str = ""
+        self._sentence_queue: list[tuple[str, str]] = []
+        self._envelope: list[float] = []
+        self._env_fps = 45
 
         self._output = QAudioOutput(self)
         self._output.setVolume(max(0.0, min(1.0, config.sounds.volume)))
@@ -86,6 +126,10 @@ class VoiceResponder(QObject):
         self._player.setAudioOutput(self._output)
         self._player.mediaStatusChanged.connect(self._on_media_status)
         self._player.errorOccurred.connect(self._on_media_error)
+
+        self._level_timer = QTimer(self)
+        self._level_timer.setInterval(22)
+        self._level_timer.timeout.connect(self._emit_speech_level)
 
         self._worker_ready.connect(self._play_file)
         self._worker_failed.connect(self._on_synth_failed)
@@ -107,16 +151,41 @@ class VoiceResponder(QObject):
             return False
 
         self.stop()
+        sentences = split_sentences(cleaned, faster_first_response=True)
+        first = sentences[0] if sentences else cleaned
+        self._sentence_queue = [(s, emotion) for s in sentences[1:]]
+        return self._enqueue_utterance(first, emotion)
+
+    def _enqueue_utterance(self, text: str, emotion: str) -> bool:
         token = threading.Event()
         with self._cancel_lock:
+            self._speech_generation += 1
+            gen = self._speech_generation
             self._active_cancel = token
-        self._pool.start(_SynthJob(lambda: self._synthesize(cleaned, emotion, token)))
+        self._current_text = text
+        self._pool.start(_SynthJob(lambda: self._synthesize(text, emotion, token, gen)))
         return True
+
+    def estimated_heard_text(self) -> str:
+        """Estimate the portion of the current utterance actually heard before interruption."""
+        text = self._current_text.strip()
+        if not text:
+            return ""
+        dur = int(self._player.duration() or 0)
+        pos = int(self._player.position() or 0)
+        if dur <= 0 or pos <= 0:
+            return text[:40]
+        frac = max(0.05, min(1.0, pos / float(dur)))
+        words = text.split()
+        keep = max(1, round(len(words) * frac))
+        return " ".join(words[:keep])
 
     def stop(self) -> None:
         with self._cancel_lock:
+            self._speech_generation += 1
             if self._active_cancel is not None:
                 self._active_cancel.set()
+        self._sentence_queue.clear()
         self._player.stop()
         self._cleanup_file()
 
@@ -135,25 +204,30 @@ class VoiceResponder(QObject):
         except RuntimeError:
             pass
 
-    def _synthesize(self, text: str, emotion: str, token: threading.Event) -> None:
+    def _synthesize(self, text: str, emotion: str, token: threading.Event, gen: int = 0) -> None:
         if token.is_set() or self._shutting_down:
             return
 
-        provider = self._config.tts.provider
         path: Path | None = None
+        edge_envelope: list[float] = []
+        try:
+            provider = self._config.tts.provider
+            if provider == "edge":
+                path, edge_envelope = self._synth_edge_with_envelope(text, emotion)
+                if path is None and not token.is_set():
+                    path = self._synth_gemini(text, emotion)
+            elif provider == "gemini":
+                path = self._synth_gemini(text, emotion)
+                if path is None and not token.is_set():
+                    path, edge_envelope = self._synth_edge_with_envelope(text, emotion)
 
-        if provider == "gemini":
-            path = self._synth_gemini(text, emotion)
-        elif provider == "edge":
-            path = self._synth_edge(text)
-
-        if path is None and provider != "sapi" and not token.is_set():
-            if provider != "edge":
-                path = self._synth_edge(text)
-            if path is None:
+            if path is None and not token.is_set():
                 path = self._synth_sapi(text)
-        elif path is None and provider == "sapi":
-            path = self._synth_sapi(text)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Unexpected TTS synthesis error: %s", exc)
+            if path is not None:
+                path.unlink(missing_ok=True)
+            path = None
 
         if token.is_set() or self._shutting_down:
             if path is not None:
@@ -161,81 +235,162 @@ class VoiceResponder(QObject):
             return
 
         if path is None:
-            self._emit_safe(self._worker_failed, "Voice synthesis unavailable", token)
+            self._emit_safe(self._worker_failed, "Voice synthesis unavailable", token, gen)
             return
 
-        self._emit_safe(self._worker_ready, str(path), token)
+        envelope = (
+            edge_envelope
+            if edge_envelope
+            else (_compute_wav_envelope(path, fps=self._env_fps) if path.suffix.lower() == ".wav" else [])
+        )
+        self._emit_safe(self._worker_ready, str(path), envelope, token, gen)
+
+    def _client_for_key(self, api_key: str):
+        with self._client_lock:
+            cached = self._clients.get(api_key)
+            if cached is not None:
+                return cached
+        from google import genai
+
+        client = genai.Client(api_key=api_key)
+        with self._client_lock:
+            self._clients[api_key] = client
+        return client
 
     def _synth_gemini(self, text: str, emotion: str) -> Path | None:
-        candidates = self._key_pool.candidates(self._config.tts.model)
-        if not candidates:
-            return None
+        cache_key = (emotion, text.lower())
+        with self._client_lock:
+            cached_pcm = self._audio_cache.get(cache_key)
+            if cached_pcm is not None:
+                self._audio_cache.move_to_end(cache_key)
+                return _write_pcm_wav(cached_pcm, sample_rate=24000)
+
         try:
-            from google import genai
             from google.genai import types
         except ImportError:
             return None
 
         cue = EMOTION_CUES.get(emotion, EMOTION_CUES["warm"])
         prompt = f"{cue}: {text}"
-        for key_num, api_key in candidates:
-            try:
-                client = genai.Client(api_key=api_key)
-                response = client.models.generate_content(
-                    model=self._config.tts.model,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        response_modalities=["AUDIO"],
-                        speech_config=types.SpeechConfig(
-                            voice_config=types.VoiceConfig(
-                                prebuilt_voice_config=types.PrebuiltVoiceConfig(
-                                    voice_name=self._config.tts.voice_name
+        tts_models: list[str] = []
+        for m in (
+            self._config.tts.model,
+            "gemini-2.5-flash-preview-tts",
+        ):
+            if m and m not in tts_models:
+                tts_models.append(m)
+
+        for model_name in tts_models:
+            candidates = self._key_pool.candidates(model_name)
+            if not candidates:
+                continue
+            for key_num, api_key in candidates:
+                try:
+                    client = self._client_for_key(api_key)
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=prompt,
+                        config=types.GenerateContentConfig(
+                            response_modalities=["AUDIO"],
+                            speech_config=types.SpeechConfig(
+                                voice_config=types.VoiceConfig(
+                                    prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                                        voice_name=self._config.tts.voice_name
+                                    )
                                 )
-                            )
+                            ),
+                            http_options=types.HttpOptions(
+                                timeout=max(10_000, int(self._config.tts.timeout_s * 1000))
+                            ),
                         ),
-                        http_options=types.HttpOptions(
-                            timeout=max(10_000, int(self._config.tts.timeout_s * 1000))
-                        ),
-                    ),
-                )
-                parts = response.candidates[0].content.parts
-                audio_bytes = next(
-                    (p.inline_data.data for p in parts if getattr(p, "inline_data", None)),
-                    None,
-                )
-                if audio_bytes:
-                    self._key_pool.mark_success(key_num, self._config.tts.model)
-                    return _write_pcm_wav(audio_bytes, sample_rate=24000)
-            except Exception as exc:  # noqa: BLE001
-                self._key_pool.mark_failure(key_num, exc, self._config.tts.model)
+                    )
+                    parts = response.candidates[0].content.parts
+                    audio_bytes = next(
+                        (p.inline_data.data for p in parts if getattr(p, "inline_data", None)),
+                        None,
+                    )
+                    if audio_bytes:
+                        self._key_pool.mark_success(key_num, model_name)
+                        if len(text) <= 140:
+                            with self._client_lock:
+                                self._audio_cache[cache_key] = audio_bytes
+                                while len(self._audio_cache) > 32:
+                                    self._audio_cache.popitem(last=False)
+                        return _write_pcm_wav(audio_bytes, sample_rate=24000)
+                except Exception as exc:  # noqa: BLE001
+                    self._key_pool.mark_failure(key_num, exc, model_name)
         return None
 
-    def _synth_edge(self, text: str) -> Path | None:
+    def _synth_edge(self, text: str, emotion: str = "warm") -> Path | None:
+        path, _ = self._synth_edge_with_envelope(text, emotion)
+        return path
+
+    def _synth_edge_with_envelope(self, text: str, emotion: str = "warm") -> tuple[Path | None, list[float]]:
+        cache_key = (emotion, text.lower())
+        with self._client_lock:
+            cached = self._edge_cache.get(cache_key)
+            if cached is not None:
+                self._edge_cache.move_to_end(cache_key)
+                audio_bytes, env = cached
+                fd, name = tempfile.mkstemp(suffix=".mp3", prefix="ana_tts_")
+                os.close(fd)
+                out = Path(name)
+                out.write_bytes(audio_bytes)
+                return out, list(env)
+
+        rate, pitch = EDGE_PROSODY.get(emotion, EDGE_PROSODY["warm"])
         try:
             import asyncio
 
             import edge_tts
 
+            audio_buf = bytearray()
+            boundaries: list[tuple[float, float]] = []
+
+            async def _run() -> None:
+                try:
+                    comm = edge_tts.Communicate(
+                        text,
+                        voice=self._config.tts.edge_voice,
+                        rate=rate,
+                        pitch=pitch,
+                        boundary="WordBoundary",
+                    )
+                except TypeError:
+                    comm = edge_tts.Communicate(
+                        text,
+                        voice=self._config.tts.edge_voice,
+                        rate=rate,
+                        pitch=pitch,
+                    )
+                async for chunk in comm.stream():
+                    ctype = chunk.get("type")
+                    if ctype == "audio":
+                        audio_buf.extend(chunk["data"])
+                    elif ctype == "WordBoundary":
+                        offset_s = float(chunk.get("offset", 0)) / 10_000_000.0
+                        dur_s = float(chunk.get("duration", 0)) / 10_000_000.0
+                        boundaries.append((offset_s, max(0.08, dur_s)))
+
+            asyncio.run(_run())
+            if not audio_buf:
+                return None, []
+
             fd, name = tempfile.mkstemp(suffix=".mp3", prefix="ana_tts_")
             os.close(fd)
             out = Path(name)
-
-            async def _run() -> None:
-                comm = edge_tts.Communicate(
-                    text,
-                    voice=self._config.tts.edge_voice,
-                    rate="-6%",
-                    pitch="-2Hz",
-                )
-                await comm.save(str(out))
-
-            asyncio.run(_run())
-            if out.is_file() and out.stat().st_size > 0:
-                return out
-            out.unlink(missing_ok=True)
-            return None
-        except (ImportError, OSError, RuntimeError, ValueError):
-            return None
+            raw_bytes = bytes(audio_buf)
+            out.write_bytes(raw_bytes)
+            env = _envelope_from_word_boundaries(boundaries, fps=self._env_fps)
+            if len(text) <= 140:
+                with self._client_lock:
+                    self._edge_cache[cache_key] = (raw_bytes, list(env))
+                    while len(self._edge_cache) > 48:
+                        self._edge_cache.popitem(last=False)
+            return out, env
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Edge TTS unavailable: %s", exc)
+            return None, []
 
     def _synth_sapi(self, text: str) -> Path | None:
         if sys.platform != "win32":
@@ -272,25 +427,43 @@ class VoiceResponder(QObject):
 
     # UI thread playback
 
-    @pyqtSlot(str, object)
-    def _play_file(self, path_str: str, token: threading.Event) -> None:
+    @pyqtSlot(str, object, object, int)
+    def _play_file(self, path_str: str, envelope: object, token: threading.Event, gen: int) -> None:
         path = Path(path_str)
-        if token.is_set() or self._shutting_down or self._muted:
+        with self._cancel_lock:
+            stale = gen != self._speech_generation
+        if stale or token.is_set() or self._shutting_down or self._muted:
             path.unlink(missing_ok=True)
             return
         self._cleanup_file()
         self._current_file = path
+        self._envelope = list(envelope) if isinstance(envelope, list) else []
         default_out = QMediaDevices.defaultAudioOutput()
         if not default_out.isNull():
             self._output.setDevice(default_out)
         self._player.setSource(QUrl.fromLocalFile(str(path)))
         self.started.emit()
+        if self._envelope:
+            self._level_timer.start()
         self._player.play()
 
-    @pyqtSlot(str, object)
-    def _on_synth_failed(self, message: str, token: threading.Event) -> None:
-        if token.is_set() or self._shutting_down:
+    def _emit_speech_level(self) -> None:
+        if not self._envelope:
             return
+        pos_ms = max(0, int(self._player.position()))
+        idx = int(pos_ms * self._env_fps / 1000.0)
+        if 0 <= idx < len(self._envelope):
+            self.speech_level_changed.emit(self._envelope[idx])
+        else:
+            self.speech_level_changed.emit(0.0)
+
+    @pyqtSlot(str, object, int)
+    def _on_synth_failed(self, message: str, token: threading.Event, gen: int) -> None:
+        with self._cancel_lock:
+            stale = gen != self._speech_generation
+        if stale or token.is_set() or self._shutting_down:
+            return
+        self._sentence_queue.clear()
         self.failed.emit(message)
         self.finished.emit()
 
@@ -300,6 +473,10 @@ class VoiceResponder(QObject):
             QMediaPlayer.MediaStatus.InvalidMedia,
         ):
             self._cleanup_file()
+            if self._sentence_queue and not self._muted and not self._shutting_down:
+                next_text, next_emo = self._sentence_queue.pop(0)
+                self._enqueue_utterance(next_text, next_emo)
+                return
             self.finished.emit()
 
     def _on_media_error(self, _error: QMediaPlayer.Error, message: str) -> None:
@@ -308,6 +485,9 @@ class VoiceResponder(QObject):
         self.finished.emit()
 
     def _cleanup_file(self) -> None:
+        self._level_timer.stop()
+        self._envelope = []
+        self.speech_level_changed.emit(0.0)
         path = self._current_file
         self._current_file = None
         if path is not None:
@@ -316,6 +496,46 @@ class VoiceResponder(QObject):
                 path.unlink(missing_ok=True)
             except OSError:
                 log.debug("Could not remove temp TTS file %s yet", path)
+
+
+def _envelope_from_word_boundaries(boundaries: list[tuple[float, float]], fps: int = 45) -> list[float]:
+    """Synthesize a smooth 45 FPS 0.0-1.0 speech envelope from Edge TTS WordBoundary timings."""
+    if not boundaries:
+        return []
+    total_s = max(off + dur for off, dur in boundaries) + 0.1
+    n_frames = max(1, int(total_s * fps))
+    env = np.zeros(n_frames, dtype=np.float32)
+    for off, dur in boundaries:
+        start = max(0, int(off * fps))
+        end = min(n_frames, max(start + 1, int((off + dur) * fps)))
+        span = end - start
+        if span > 0:
+            t = np.linspace(0.0, np.pi, span, dtype=np.float32)
+            env[start:end] = np.maximum(env[start:end], 0.35 + 0.65 * np.sin(t))
+    return [round(float(v), 3) for v in env]
+
+
+def _compute_wav_envelope(path: Path, fps: int = 45) -> list[float]:
+    """Extract normalized 0.0-1.0 speech amplitude envelope at `fps`."""
+    try:
+        with wave.open(str(path), "rb") as wf:
+            rate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+        if not frames or rate <= 0:
+            return []
+        samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        hop = max(1, int(rate / fps))
+        usable = (samples.size // hop) * hop
+        if usable == 0:
+            return []
+        blocks = samples[:usable].reshape(-1, hop)
+        rms = np.sqrt(np.mean(blocks * blocks, axis=1))
+        peak = float(np.percentile(rms, 95)) if rms.size else 1.0
+        scale = max(peak, 0.04)
+        norm = np.clip(rms / scale, 0.0, 1.0)
+        return [round(float(v), 3) for v in norm]
+    except Exception:  # noqa: BLE001
+        return []
 
 
 def _write_pcm_wav(pcm_bytes: bytes, sample_rate: int = 24000) -> Path:

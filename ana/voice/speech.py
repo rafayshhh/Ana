@@ -1,7 +1,7 @@
 """Microphone capture and offline speech recognition.
 
 No Qt in this module: `SpeechEngine.listen_once` blocks and is driven from a
-worker thread by `fex.voice.listener`.
+worker thread by `ana.voice.listener`.
 
 Recognition uses vosk, which runs entirely offline on the CPU and downloads its
 model on first use. The recorder uses a simple energy gate for voice activity:
@@ -22,7 +22,7 @@ from enum import Enum, auto
 import numpy as np
 
 from ana.core.config import AudioSettings, VoiceSettings
-from ana.voice.gain import apply_gain, peak_and_rms
+from ana.voice.gain import StreamingGain, apply_gain, peak_and_rms
 
 log = logging.getLogger(__name__)
 
@@ -222,7 +222,13 @@ class Recorder:
         self._settings = settings
         self._audio = audio or AudioSettings()
 
-    def record(self, cancelled: Callable[[], bool] | None = None) -> np.ndarray | None:
+    def record(
+        self,
+        cancelled: Callable[[], bool] | None = None,
+        *,
+        on_speech_started: Callable[[], None] | None = None,
+        on_level: Callable[[float], None] | None = None,
+    ) -> np.ndarray | None:
         """Capture one utterance. Returns gained int16 mono audio, or None if nothing was said."""
         sd = sounddevice()
 
@@ -236,10 +242,12 @@ class Recorder:
             threshold=active_threshold,
             silence_ms=round(self._audio.silence_end_seconds * 1000),
         )
+        stream_gain = StreamingGain(self._audio)
         chunks: list[np.ndarray] = []
         preroll_frames = max(1, round(self._audio.pre_roll_seconds * 1000 / FRAME_MS))
         preroll: deque[np.ndarray] = deque(maxlen=preroll_frames)
         started = False
+        active_speech_frames = 0
 
         name, index = describe_input(device)
         log.info("pipeline audio: device=%r index=%s rate=%d capture_rate=%d", name, index, rate, capture_rate)
@@ -261,9 +269,15 @@ class Recorder:
                 if overflowed:
                     log.debug("Input overflow while recording")
                 frame = resample_int16(frame.reshape(-1), capture_rate, rate)
-                levels.append(VadSegmenter.rms(frame))
+                gained_frame, _ = stream_gain.apply(frame)
+                rms_val = VadSegmenter.rms(gained_frame)
+                levels.append(rms_val)
+                if rms_val >= active_threshold:
+                    active_speech_frames += 1
+                if on_level is not None and (started or rms_val >= active_threshold):
+                    on_level(min(1.0, rms_val / max(active_threshold * 6.0, 0.02)))
 
-                decision = segmenter.feed(frame)
+                decision = segmenter.feed(gained_frame)
                 if decision is Decision.TIMED_OUT:
                     self._log_level(levels, name, index, rate, active_threshold)
                     log.info("No speech detected")
@@ -274,14 +288,21 @@ class Recorder:
                     if not started:
                         chunks.extend(preroll)
                         started = True
+                        if on_speech_started is not None:
+                            on_speech_started()
                     chunks.append(frame.copy())
                 if decision is Decision.FINISHED:
                     break
 
         self._log_level(levels, name, index, rate, active_threshold)
-        if not chunks:
+        if not chunks or active_speech_frames < 4:
+            log.info("Discarding brief noise burst (%d active frames)", active_speech_frames)
             return None
         raw = np.concatenate(chunks)
+        raw_peak, _ = peak_and_rms(raw)
+        if raw_peak < 1e-4:
+            log.info("Discarding near-silent capture (raw_peak=%.6f)", raw_peak)
+            return None
         noise = peak_and_rms(np.concatenate(preroll))[1] if preroll else 0.0
         gained, stats = apply_gain(raw, noise, self._audio)
         log.info(

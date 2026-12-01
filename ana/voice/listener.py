@@ -38,12 +38,18 @@ class VoiceListener(QObject):
 
     model_loading = pyqtSignal()
     model_ready = pyqtSignal()
+    speech_started = pyqtSignal()
+    speech_level = pyqtSignal(float)
+    transcribing = pyqtSignal()
     recognized = pyqtSignal(str)
     failed = pyqtSignal(str)
 
     # Emitted on the worker thread, forwarded by the slots below.
     _worker_model_loading = pyqtSignal()
     _worker_model_ready = pyqtSignal()
+    _worker_speech_started = pyqtSignal()
+    _worker_speech_level = pyqtSignal(float)
+    _worker_transcribing = pyqtSignal()
     _worker_recognized = pyqtSignal(str)
     _worker_failed = pyqtSignal(str)
 
@@ -65,6 +71,7 @@ class VoiceListener(QObject):
         self._shutting_down = False
         self._busy = threading.Lock()
         self._available: bool | None = None
+        self._available_checked_at: float = 0.0  # monotonic time of last check
 
         # Workers emit the private signals. Because these slots are methods of
         # self (which lives on the UI thread), Qt queues them, so the public
@@ -72,6 +79,9 @@ class VoiceListener(QObject):
         # `signal.emit` instead of a real slot does not survive the thread hop.
         self._worker_model_loading.connect(self._forward_model_loading)
         self._worker_model_ready.connect(self._forward_model_ready)
+        self._worker_speech_started.connect(self._forward_speech_started)
+        self._worker_speech_level.connect(self._forward_speech_level)
+        self._worker_transcribing.connect(self._forward_transcribing)
         self._worker_recognized.connect(self._forward_recognized)
         self._worker_failed.connect(self._forward_failed)
 
@@ -82,6 +92,18 @@ class VoiceListener(QObject):
     @pyqtSlot()
     def _forward_model_ready(self) -> None:
         self.model_ready.emit()
+
+    @pyqtSlot()
+    def _forward_speech_started(self) -> None:
+        self.speech_started.emit()
+
+    @pyqtSlot(float)
+    def _forward_speech_level(self, level: float) -> None:
+        self.speech_level.emit(level)
+
+    @pyqtSlot()
+    def _forward_transcribing(self) -> None:
+        self.transcribing.emit()
 
     @pyqtSlot(str)
     def _forward_recognized(self, text: str) -> None:
@@ -98,15 +120,23 @@ class VoiceListener(QObject):
         return self._config.voice.enabled
 
     def microphone_available(self) -> bool:
-        """Cached check, so we do not re-query PortAudio on every wake."""
-        if self._available is None:
-            try:
-                self._available = bool(list_input_devices())
-            except Exception:
-                log.exception("Could not query audio devices")
-                self._available = False
-            if not self._available:
-                log.warning("No microphone detected, voice input is off")
+        """Cached check; re-queries PortAudio if mic was absent (hot-plug support)."""
+        import time
+
+        now = time.monotonic()
+        # Re-check if previously False and at least 30 s have passed (device may be plugged in).
+        if self._available is False and now - self._available_checked_at < 30.0:
+            return False
+        if self._available is not None and self._available:
+            return True
+        try:
+            self._available = bool(list_input_devices())
+        except Exception:
+            log.exception("Could not query audio devices")
+            self._available = False
+        self._available_checked_at = now
+        if not self._available:
+            log.warning("No microphone detected, voice input is off")
         return self._available
 
     # Jobs
@@ -167,7 +197,14 @@ class VoiceListener(QObject):
                 if cancel_token.is_set() or self._shutting_down:
                     return
 
-                audio = self._engine.recorder.record(cancelled=cancel_token.is_set)
+                try:
+                    audio = self._engine.recorder.record(
+                        cancelled=cancel_token.is_set,
+                        on_speech_started=lambda: self._emit_safe(self._worker_speech_started),
+                        on_level=lambda lvl: self._emit_safe(self._worker_speech_level, lvl),
+                    )
+                except TypeError:
+                    audio = self._engine.recorder.record(cancelled=cancel_token.is_set)
                 if cancel_token.is_set() or self._shutting_down:
                     log.info("Discarding speech result, capture was cancelled")
                     return
@@ -175,6 +212,7 @@ class VoiceListener(QObject):
                     self._emit_safe(self._worker_failed, NOT_HEARD_MESSAGE)
                     return
 
+                self._emit_safe(self._worker_transcribing)
                 text = self._transcribe(audio)
                 if cancel_token.is_set() or self._shutting_down:
                     log.info("Discarding speech result, capture was cancelled")

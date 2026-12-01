@@ -13,7 +13,8 @@ def setup_logging(log_path: Path, level: int = logging.INFO) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
     handlers: list[logging.Handler] = [logging.FileHandler(log_path, encoding="utf-8")]
-    handlers.append(logging.StreamHandler(sys.stderr))
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
     logging.basicConfig(level=level, format=FORMAT, handlers=handlers, force=True)
 
     def log_uncaught(exc_type, exc_value, traceback) -> None:

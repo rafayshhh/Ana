@@ -6,7 +6,9 @@ DialoguePanel, CommandInput).
 
 from __future__ import annotations
 
+import ctypes
 import logging
+import os
 
 from PyQt6.QtCore import QPoint, Qt, pyqtSignal
 from PyQt6.QtGui import QMouseEvent
@@ -22,6 +24,7 @@ from ana.ui.command_input import CommandInput
 from ana.ui.dialogue import DialoguePanel
 from ana.ui.hologram import HologramRenderer
 from ana.ui.mic_badge import MicOffBadge
+from ana.ui.perch import find_active_window_perch
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +33,8 @@ class AnaWindow(QWidget):
     """Renders Ana's hologram and turns user input into wake/command signals."""
 
     wake_requested = pyqtSignal()
+    clicked = pyqtSignal()
+    joi_moment_requested = pyqtSignal()
     command_entered = pyqtSignal(str)
     sleep_requested = pyqtSignal()
     typing = pyqtSignal()
@@ -40,21 +45,32 @@ class AnaWindow(QWidget):
         super().__init__()
         self._config = config
         self._drag_offset: QPoint | None = None
+        self._drag_start: QPoint | None = None
+        self._drag_moved = False
         self._user_moved = False
+        self._click_through = config.hologram.click_through
+        self._exclude_from_capture = config.hologram.exclude_from_capture
+        self._compact_mode = config.hologram.compact_mode
+        self._tucked = False
 
         flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.Tool
         if config.always_on_top:
             flags |= Qt.WindowType.WindowStaysOnTopHint
+        if self._click_through:
+            flags |= Qt.WindowType.WindowTransparentForInput
         self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setWindowTitle("Ana")
-        self.setFixedSize(config.sprite_size, config.sprite_size)
+        initial_size = int(config.sprite_size * 0.58) if self._compact_mode else config.sprite_size
+        self.setFixedSize(initial_size, initial_size)
 
         self._hologram = HologramRenderer(config, self)
-        self._hologram.setGeometry(0, 0, config.sprite_size, config.sprite_size)
+        self._hologram.set_display_size(initial_size)
+        self._hologram.setGeometry(0, 0, initial_size, initial_size)
 
         self._badge = MicOffBadge(self)
-        self._badge.move(config.sprite_size - self._badge.width() - 4, 4)
+        self._badge.move(initial_size - self._badge.width() - 4, 4)
 
         self._bubble = SpeechBubble()
         self._dialogue = DialoguePanel(
@@ -99,6 +115,13 @@ class AnaWindow(QWidget):
     def set_speaking(self, speaking: bool) -> None:
         self._hologram.set_speaking(speaking)
 
+    def set_speech_level(self, level: float) -> None:
+        self._hologram.set_speech_level(level)
+
+    def trigger_joi_gesture(self) -> None:
+        """Activate Joi's iconic leaning & pointing finger hologram gesture."""
+        self._hologram.trigger_joi_gesture()
+
     def set_muted(self, muted: bool) -> None:
         """Show or hide the mic-off badge in Ana's corner."""
         self._badge.setVisible(muted)
@@ -115,10 +138,74 @@ class AnaWindow(QWidget):
         *,
         status: str = "PRESENT",
         duration_ms: int | None = None,
+        thought: str = "",
     ) -> None:
         """Display Ana's emotional reply in the cyberpunk dialogue panel."""
         self._sync_satellites()
-        self._dialogue.show_message(text, status=status, duration_ms=duration_ms)
+        rendered = f"({thought})\n{text}" if thought else text
+        self._dialogue.show_message(rendered, status=status, duration_ms=duration_ms)
+
+    def set_click_through(self, enabled: bool) -> None:
+        self._click_through = bool(enabled)
+        self.setWindowFlag(Qt.WindowType.WindowTransparentForInput, self._click_through)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, self._click_through)
+        self.show()
+        self._apply_win32_flags()
+
+    def set_exclude_from_capture(self, enabled: bool) -> None:
+        self._exclude_from_capture = bool(enabled)
+        self._apply_win32_flags()
+
+    def set_compact_mode(self, compact: bool) -> None:
+        self._compact_mode = bool(compact)
+        size = int(self._config.sprite_size * 0.58) if self._compact_mode else self._config.sprite_size
+        self.setFixedSize(size, size)
+        self._hologram.set_display_size(size)
+        self._hologram.setGeometry(0, 0, size, size)
+        self._badge.move(size - self._badge.width() - 4, 4)
+        self._sync_satellites()
+
+    def set_tucked(self, tucked: bool) -> None:
+        """Tuck Ana partially below the taskbar edge for extra screen space."""
+        self._tucked = bool(tucked)
+        screen = self.screen()
+        if screen is None:
+            return
+        full = screen.geometry()
+        avail = screen.availableGeometry()
+        if self._tucked:
+            self.move(self.x(), full.bottom() - int(self.height() * 0.28))
+            self.setWindowOpacity(0.45)
+        else:
+            self.move(self.x(), avail.bottom() - self.height() - 24)
+            self.setWindowOpacity(1.0)
+        self._sync_satellites()
+
+    def perch_on_active_window(self) -> bool:
+        hwnd = int(self.winId()) if self.isVisible() else 0
+        pos = find_active_window_perch(self.width(), exclude_hwnd=hwnd)
+        if pos is None:
+            return False
+        self._user_moved = True
+        self.move(pos[0], pos[1])
+        self._sync_satellites()
+        return True
+
+    def _apply_win32_flags(self) -> None:
+        if os.name != "nt" or not self.isVisible():
+            return
+        try:
+            hwnd = int(self.winId())
+            user32 = ctypes.windll.user32
+            gwl_exstyle = -20
+            ws_ex_noactivate = 0x08000000
+            style = user32.GetWindowLongW(hwnd, gwl_exstyle)
+            if not (style & ws_ex_noactivate):
+                user32.SetWindowLongW(hwnd, gwl_exstyle, style | ws_ex_noactivate)
+            affinity = 0x00000011 if self._exclude_from_capture else 0x00000000
+            user32.SetWindowDisplayAffinity(hwnd, affinity)
+        except Exception:  # noqa: BLE001
+            log.debug("Could not apply Win32 hologram window flags")
 
     def _place_window(self) -> None:
         if self._config.start_position is not None:
@@ -144,6 +231,7 @@ class AnaWindow(QWidget):
         super().showEvent(event)
         if self._config.start_position is None and not self._user_moved:
             self._place_window()
+        self._apply_win32_flags()
         self._sync_satellites()
 
     def moveEvent(self, event) -> None:
@@ -156,19 +244,42 @@ class AnaWindow(QWidget):
         self._dialogue.hide()
         self._input.close_input()
 
+    def enterEvent(self, event) -> None:
+        self._hologram.set_hovered(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hologram.set_hovered(False)
+        super().leaveEvent(event)
+
     def mousePressEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
-            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            pos = event.globalPosition().toPoint()
+            self._drag_offset = pos - self.frameGeometry().topLeft()
+            self._drag_start = pos
+            self._drag_moved = False
             event.accept()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            pos = event.globalPosition().toPoint()
+            if self._drag_start is not None and (pos - self._drag_start).manhattanLength() >= 5:
+                self._drag_moved = True
             self._user_moved = True
-            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            self.move(pos - self._drag_offset)
             event.accept()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        was_click = (
+            event.button() == Qt.MouseButton.LeftButton
+            and self._drag_offset is not None
+            and not self._drag_moved
+        )
         self._drag_offset = None
+        self._drag_start = None
+        self._drag_moved = False
+        if was_click:
+            self.clicked.emit()
         event.accept()
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
@@ -181,11 +292,16 @@ class AnaWindow(QWidget):
             self.wake_requested.emit()
             event.accept()
             return
+        if event.key() == Qt.Key.Key_Escape:
+            self.sleep_requested.emit()
+            event.accept()
+            return
         super().keyPressEvent(event)
 
     def contextMenuEvent(self, event) -> None:
         menu = QMenu(self)
         menu.addAction(f'Wake Ana (say "{self._config.assistant_name}")', self.wake_requested.emit)
+        menu.addAction("Play Joi moment", self.joi_moment_requested.emit)
         menu.addAction("Clear Memory", self.clear_memory_requested.emit)
         start_with_windows = menu.addAction("Start with Windows")
         start_with_windows.setCheckable(True)
@@ -203,7 +319,10 @@ class AnaWindow(QWidget):
                 disable_autostart()
         except OSError:
             log.exception("Could not change Start with Windows")
-
-
-# Compatibility alias
-FexWindow = AnaWindow
+            # Re-sync the checkbox to the actual registry state so it isn't
+            # left showing the failed requested value.
+            action = self.sender()
+            if action is not None:
+                action.blockSignals(True)
+                action.setChecked(autostart_enabled())
+                action.blockSignals(False)

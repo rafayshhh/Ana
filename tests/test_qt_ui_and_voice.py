@@ -75,6 +75,44 @@ class StateMachineTests(unittest.TestCase):
         self.assertFalse(machine.in_conversation)
         QCoreApplication.processEvents()
 
+    def test_wake_ignores_active_states_and_wakes_from_done(self) -> None:
+        _ensure_qapp()
+        machine = StateMachine(
+            Timeouts(waking_ms=200, listening_ms=500, chat_listening_ms=900, done_ms=200),
+            max_speaking_hold_ms=80,
+        )
+        machine.wake()
+        self.assertEqual(machine.state, State.WAKING)
+        # Repeated wake() while WAKING or LISTENING should be a quiet no-op
+        with self.assertNoLogs("ana.core.state", level="WARNING"):
+            machine.wake()
+            machine._transition(State.LISTENING)
+            machine.wake()
+            self.assertEqual(machine.state, State.LISTENING)
+
+        machine.heard_command("hi")
+        machine.begin_speaking(keep_listening=False)
+        machine.extend_speaking()
+        self.assertEqual(machine.state, State.SPEAKING)
+        machine.finish_speaking()
+        self.assertEqual(machine.state, State.DONE)
+
+        # Waking from DONE should transition cleanly through SLEEPING -> WAKING
+        machine.wake()
+        self.assertEqual(machine.state, State.WAKING)
+        QCoreApplication.processEvents()
+
+    def test_hotkey_listener_debounces_key_repeats(self) -> None:
+        app = _ensure_qapp()
+        listener = HotkeyListener(Config(), debounce_s=0.3)
+        hits: list[int] = []
+        listener.pressed.connect(lambda: hits.append(1))
+        listener._on_press()
+        listener._on_press()
+        listener._on_press()
+        app.processEvents()
+        self.assertEqual(len(hits), 1)
+
 
 class VoiceAndAudioQtTests(unittest.TestCase):
     def test_chime_generation_creates_valid_wav(self) -> None:
@@ -195,6 +233,131 @@ class UiTests(unittest.TestCase):
                 win._list.itemActivated.emit(item)
             startfile_mock.assert_not_called()
             self.assertIn("File missing", win._title.text())
+
+    def test_state_machine_interrupt_and_interactive_hologram_gesture(self) -> None:
+        _ensure_qapp()
+        cfg = Config()
+        sm = StateMachine(cfg.timeouts)
+        sm.wake()
+        sm._transition(State.LISTENING)
+        sm.heard_command("tell me something")
+        sm.begin_speaking(keep_listening=False)
+        self.assertEqual(sm.state, State.SPEAKING)
+        self.assertTrue(sm.interrupt_speaking())
+        self.assertEqual(sm.state, State.LISTENING)
+        self.assertTrue(sm.in_conversation)
+
+        renderer = HologramRenderer(cfg)
+        renderer.set_hovered(True)
+        self.assertTrue(renderer._hovered)
+        renderer.trigger_joi_gesture()
+        self.assertEqual(renderer._mood, HologramMood.LONELY_FIX)
+        self.assertEqual(renderer._current_pose, "reaching")
+
+    def test_wake_listener_recovers_from_portaudio_error_and_feeds_silence_tail(self) -> None:
+        import numpy as np
+
+        from ana.voice.wakeword import WakeWordDetector
+
+        _ensure_qapp()
+
+        class _FakePortAudioError(Exception):
+            pass
+
+        class _FakeDetector(WakeWordDetector):
+            def __init__(self) -> None:
+                self.frames = 0
+
+            @property
+            def sample_rate(self) -> int:
+                return 16000
+
+            @property
+            def frame_samples(self) -> int:
+                return 512
+
+            def prepare(self) -> None:
+                pass
+
+            def process(self, frame: np.ndarray) -> bool:
+                self.frames += 1
+                # Fire on the trailing quiet frame (2nd frame)
+                return self.frames >= 2
+
+        detector = _FakeDetector()
+        wake = WakeWordListener(Config(), detector=detector)
+        fired: list[bool] = []
+        wake.detected.connect(lambda: fired.append(True))
+
+        loud = np.ones((512, 1), dtype=np.int16) * 2000
+        quiet = np.zeros((512, 1), dtype=np.int16)
+        reads = [_FakePortAudioError("MME error 6"), (loud, False), (quiet, False)]
+
+        class _FakeStream:
+            def start(self) -> None:
+                pass
+
+            def stop(self) -> None:
+                pass
+
+            def close(self) -> None:
+                pass
+
+            def read(self, _n: int):
+                if reads:
+                    item = reads.pop(0)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+                wake._stop.set()
+                return (quiet, False)
+
+        fake_sd = mock.Mock()
+        fake_sd.PortAudioError = _FakePortAudioError
+        fake_sd.InputStream.return_value = _FakeStream()
+        fake_sd.query_devices.return_value = [
+            {"name": "Internal Mic", "max_input_channels": 2, "default_samplerate": 16000, "hostapi": 0}
+        ]
+        fake_sd.query_hostapis.return_value = {"name": "MME"}
+
+        with (
+            mock.patch("ana.voice.wake_listener.sounddevice", return_value=fake_sd),
+            mock.patch("ana.voice.wake_listener.resolve_device", return_value=None),
+            mock.patch("ana.voice.wake_listener.open_rate_for_device", return_value=16000),
+            mock.patch("ana.voice.wake_listener.time.sleep"),
+        ):
+            wake._active.set()
+            wake._loop()
+
+        fake_sd._terminate.assert_called()
+        fake_sd._initialize.assert_called()
+        self.assertGreaterEqual(detector.frames, 2)
+
+    def test_ink_overlay_window_modes_and_voice_generation_guard(self) -> None:
+        from ana.audio.voice_out import VoiceResponder
+        from ana.ui.ink_overlay import InkOverlay
+        from ana.ui.window import AnaWindow
+
+        _ensure_qapp()
+        cfg = Config()
+        win = AnaWindow(cfg)
+        win.set_compact_mode(True)
+        self.assertLess(win.width(), cfg.sprite_size)
+        win.set_compact_mode(False)
+        self.assertEqual(win.width(), cfg.sprite_size)
+
+        ink = InkOverlay()
+        ink.show_shapes([{"type": "arrow", "x1": 0.2, "y1": 0.2, "x2": 0.5, "y2": 0.5}], duration_ms=500)
+        self.assertTrue(ink.isVisible())
+        ink.clear()
+        self.assertFalse(ink.isVisible())
+
+        tts = VoiceResponder(cfg)
+        tts._current_text = "I am right here with you tonight."
+        self.assertTrue(tts.estimated_heard_text())
+        gen_before = tts._speech_generation
+        tts.stop()
+        self.assertGreater(tts._speech_generation, gen_before)
 
 
 if __name__ == "__main__":

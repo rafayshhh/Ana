@@ -61,4 +61,9 @@ if __name__ == "__main__":
         except Exception:  # noqa: BLE001, S110
             pass
         exit_code = 1
-    sys.exit(exit_code)
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:  # noqa: BLE001, S110
+        pass
+    os._exit(exit_code)

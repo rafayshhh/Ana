@@ -52,6 +52,9 @@ class StreamingGain:
         _peak, rms = peak_and_rms(frame)
         if self.noise_floor is None:
             self.noise_floor = rms
+        elif rms < self.noise_floor:
+            # Track downward quickly so a loud initial frame doesn't lock out quiet speech.
+            self.noise_floor = 0.5 * self.noise_floor + 0.5 * rms
         elif rms <= self.noise_floor * self._settings.gate_ratio:
             self.noise_floor = 0.9 * self.noise_floor + 0.1 * rms
         return apply_gain(frame, self.noise_floor, self._settings)

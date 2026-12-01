@@ -28,7 +28,7 @@ PROJECT_ROOT = _project_root()
 CONFIG_FILENAME = "config.json"
 
 DEFAULT_STT_PHRASES = (
-    "Ana, I feel lonely tonight",
+    "Open dashboard Ana",
     "Organize my Downloads",
     "Valorant kholo",
     "Spotify chalao",
@@ -78,16 +78,23 @@ DEFAULTS: dict = {
         "glitch_effects": True,
         "idle_opacity": 0.62,
         "active_opacity": 0.96,
+        "ambient_joi": False,
+        "ambient_min_s": 45,
+        "ambient_max_s": 110,
+        "click_through": False,
+        "exclude_from_capture": False,
+        "compact_mode": False,
+        "perch_enabled": False,
     },
     "audio": {
         "input_device": None,
-        "max_gain": 10,
-        "target_peak": 0.3,
+        "max_gain": 25,
+        "target_peak": 0.42,
         "vad_aggressiveness": 1,
-        "vad_floor": 0.004,
-        "silence_end_seconds": 1.5,
-        "pre_roll_seconds": 0.4,
-        "gate_ratio": 3,
+        "vad_floor": 0.002,
+        "silence_end_seconds": 1.4,
+        "pre_roll_seconds": 0.45,
+        "gate_ratio": 1.5,
     },
     "voice": {
         "enabled": True,
@@ -95,23 +102,24 @@ DEFAULTS: dict = {
         "language": "en-us",
         "sample_rate": 16000,
         "input_device": None,
-        "silence_ms": 1200,
-        "max_record_s": 14,
-        "speech_start_timeout_s": 7,
-        "vad_threshold": 0.02,
+        "silence_ms": 1400,
+        "max_record_s": 25,
+        "speech_start_timeout_s": 8,
+        "vad_threshold": 0.002,
         "hotkey": "f9",
+        "barge_in_enabled": False,
     },
     "wake_word": {
         "enabled": True,
         "engine": "vosk",
         "model": "",
         "variants": list(DEFAULT_WAKE_VARIANTS),
-        "sensitivity": 0.5,
-        "cooldown_s": 2,
+        "sensitivity": 0.45,
+        "cooldown_s": 2.5,
     },
     "stt": {
         "provider": "groq",
-        "model": "whisper-large-v3",
+        "model": "whisper-large-v3-turbo",
         "temperature": 0,
         "silence_peak": 0.003,
         "daily_warn_at": 1800,
@@ -120,11 +128,11 @@ DEFAULTS: dict = {
     },
     "tts": {
         "enabled": True,
-        "provider": "gemini",
+        "provider": "edge",
         "model": "gemini-2.5-flash-preview-tts",
         "voice_name": "Aoede",
-        "edge_voice": "en-US-JennyNeural",
-        "timeout_s": 12.0,
+        "edge_voice": "en-US-AvaNeural",
+        "timeout_s": 10.0,
     },
     "sounds": {
         "enabled": True,
@@ -135,13 +143,15 @@ DEFAULTS: dict = {
     },
     "llm": {
         "enabled": True,
-        "model": "gemini-3.5-flash",
+        "provider": "gemini",
+        "model": "gemini-flash-lite-latest",
+        "base_url": "",
         "fallback_models": [
-            "gemini-3.5-flash-lite",
-            "gemini-flash-latest",
-            "gemini-3.1-pro-preview",
+            "gemini-3-flash-preview",
+            "gemini-3.1-flash-lite-preview",
         ],
-        "timeout_s": 8,
+        "fallback_providers": ["nvidia", "openrouter", "groq", "openai", "anthropic", "ollama"],
+        "timeout_s": 12,
         "cache_size": 128,
     },
     "conversation": {
@@ -197,18 +207,25 @@ class HologramSettings:
     glitch_effects: bool = True
     idle_opacity: float = 0.62
     active_opacity: float = 0.96
+    ambient_joi: bool = False
+    ambient_min_s: int = 45
+    ambient_max_s: int = 110
+    click_through: bool = False
+    exclude_from_capture: bool = False
+    compact_mode: bool = False
+    perch_enabled: bool = False
 
 
 @dataclass(frozen=True)
 class AudioSettings:
     input_device: int | str | None = None
-    max_gain: float = 10.0
-    target_peak: float = 0.3
+    max_gain: float = 25.0
+    target_peak: float = 0.42
     vad_aggressiveness: int = 1
-    vad_floor: float = 0.004
-    silence_end_seconds: float = 1.5
-    pre_roll_seconds: float = 0.4
-    gate_ratio: float = 3.0
+    vad_floor: float = 0.002
+    silence_end_seconds: float = 1.4
+    pre_roll_seconds: float = 0.45
+    gate_ratio: float = 1.5
 
     def vad_threshold(self) -> float:
         """1 is the most sensitive. Higher numbers demand a louder voice."""
@@ -222,11 +239,12 @@ class VoiceSettings:
     language: str = "en-us"
     sample_rate: int = 16000
     input_device: int | str | None = None
-    silence_ms: int = 1200
-    max_record_s: float = 14.0
-    speech_start_timeout_s: float = 7.0
-    vad_threshold: float = 0.02
+    silence_ms: int = 1400
+    max_record_s: float = 25.0
+    speech_start_timeout_s: float = 8.0
+    vad_threshold: float = 0.002
     hotkey: str = "f9"
+    barge_in_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -235,14 +253,14 @@ class WakeWordSettings:
     engine: str = "vosk"
     model: str = ""
     variants: tuple[str, ...] = DEFAULT_WAKE_VARIANTS
-    sensitivity: float = 0.5
-    cooldown_s: float = 2.0
+    sensitivity: float = 0.45
+    cooldown_s: float = 2.5
 
 
 @dataclass(frozen=True)
 class SttSettings:
     provider: str = "groq"
-    model: str = "whisper-large-v3"
+    model: str = "whisper-large-v3-turbo"
     temperature: float = 0.0
     silence_peak: float = 0.003
     daily_warn_at: int = 1800
@@ -257,11 +275,11 @@ class SttSettings:
 @dataclass(frozen=True)
 class TtsSettings:
     enabled: bool = True
-    provider: str = "gemini"
+    provider: str = "edge"
     model: str = "gemini-2.5-flash-preview-tts"
     voice_name: str = "Aoede"
-    edge_voice: str = "en-US-JennyNeural"
-    timeout_s: float = 12.0
+    edge_voice: str = "en-US-AvaNeural"
+    timeout_s: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -276,13 +294,15 @@ class SoundSettings:
 @dataclass(frozen=True)
 class LlmSettings:
     enabled: bool = True
-    model: str = "gemini-3.5-flash"
+    provider: str = "gemini"
+    model: str = "gemini-flash-lite-latest"
+    base_url: str = ""
     fallback_models: tuple[str, ...] = (
-        "gemini-3.5-flash-lite",
-        "gemini-flash-latest",
-        "gemini-3.1-pro-preview",
+        "gemini-3-flash-preview",
+        "gemini-3.1-flash-lite-preview",
     )
-    timeout_s: float = 8.0
+    fallback_providers: tuple[str, ...] = ("nvidia", "openrouter", "groq", "openai", "anthropic", "ollama")
+    timeout_s: float = 12.0
     cache_size: int = 128
 
     @property
@@ -468,12 +488,21 @@ def load_config(root: Path = PROJECT_ROOT) -> Config:
     )
 
     holo_data = _as_dict(data.get("hologram"))
+    ambient_min = max(15, _int(holo_data, "ambient_min_s", 45))
+    ambient_max = max(ambient_min, _int(holo_data, "ambient_max_s", 110))
     hologram = HologramSettings(
         fps=max(15, min(60, _int(holo_data, "fps", 45))),
         scanlines=bool(holo_data.get("scanlines", True)),
         glitch_effects=bool(holo_data.get("glitch_effects", True)),
         idle_opacity=_float(holo_data, "idle_opacity", 0.62),
         active_opacity=_float(holo_data, "active_opacity", 0.96),
+        ambient_joi=bool(holo_data.get("ambient_joi", True)),
+        ambient_min_s=ambient_min,
+        ambient_max_s=ambient_max,
+        click_through=bool(holo_data.get("click_through", False)),
+        exclude_from_capture=bool(holo_data.get("exclude_from_capture", False)),
+        compact_mode=bool(holo_data.get("compact_mode", False)),
+        perch_enabled=bool(holo_data.get("perch_enabled", False)),
     )
 
     audio_data = _as_dict(data.get("audio"))
@@ -483,7 +512,7 @@ def load_config(root: Path = PROJECT_ROOT) -> Config:
         max_gain=_float(audio_data, "max_gain", 10.0),
         target_peak=_float(audio_data, "target_peak", 0.3),
         vad_aggressiveness=_int(audio_data, "vad_aggressiveness", 1),
-        vad_floor=_float(audio_data, "vad_floor", 0.004),
+        vad_floor=_float(audio_data, "vad_floor", AudioSettings.vad_floor),
         silence_end_seconds=_float(audio_data, "silence_end_seconds", 1.5),
         pre_roll_seconds=_float(audio_data, "pre_roll_seconds", 0.4),
         gate_ratio=_float(audio_data, "gate_ratio", 3.0),
@@ -500,8 +529,9 @@ def load_config(root: Path = PROJECT_ROOT) -> Config:
         silence_ms=_int(voice_data, "silence_ms", 1200),
         max_record_s=_float(voice_data, "max_record_s", 14.0),
         speech_start_timeout_s=_float(voice_data, "speech_start_timeout_s", 7.0),
-        vad_threshold=_float(voice_data, "vad_threshold", 0.02),
+        vad_threshold=_float(voice_data, "vad_threshold", VoiceSettings.vad_threshold),
         hotkey=str(voice_data.get("hotkey", "f9")),
+        barge_in_enabled=bool(voice_data.get("barge_in_enabled", True)),
     )
 
     wake_data = _as_dict(data.get("wake_word"))
@@ -547,12 +577,18 @@ def load_config(root: Path = PROJECT_ROOT) -> Config:
     llm_data = _as_dict(data.get("llm"))
     llm = LlmSettings(
         enabled=bool(llm_data.get("enabled", True)),
+        provider=str(llm_data.get("provider", "gemini")).strip().lower() or "gemini",
         model=str(llm_data.get("model", LlmSettings.model)),
+        base_url=str(llm_data.get("base_url", "")).strip(),
         fallback_models=_str_sequence(
             llm_data.get("fallback_models"),
             LlmSettings.fallback_models,
         ),
-        timeout_s=_float(llm_data, "timeout_s", 8.0),
+        fallback_providers=_str_sequence(
+            llm_data.get("fallback_providers"),
+            LlmSettings.fallback_providers,
+        ),
+        timeout_s=_float(llm_data, "timeout_s", 12.0),
         cache_size=_int(llm_data, "cache_size", 128),
     )
 

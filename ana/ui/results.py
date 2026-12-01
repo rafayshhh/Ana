@@ -9,6 +9,7 @@ from pathlib import Path
 
 from PyQt6.QtCore import QRect, Qt
 from PyQt6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QListWidget,
@@ -92,7 +93,7 @@ class FileResultsWindow(QWidget):
     def _place_near(self, near: QRect) -> None:
         x = near.left() - self.width() - 10
         y = near.center().y() - self.height() // 2
-        screen = self.screen()
+        screen = self.screen() or QApplication.primaryScreen()
         if screen is not None:
             area = screen.availableGeometry()
             if x < area.left():

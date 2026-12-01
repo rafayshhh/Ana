@@ -24,6 +24,8 @@ def run(argument: str, ctx: ActionContext) -> ActionResult:
         return ActionResult.failure(f'Could not find "{parts[0]}" to rename.')
 
     new_name = Path(parts[1]).name
+    # Sanitize Windows-illegal characters: < > : " | ? *
+    new_name = re.sub(r'[<>:"|?*]', "_", new_name)
     if not Path(new_name).suffix and src.suffix:
         new_name = f"{new_name}{src.suffix}"
     dst = src.with_name(new_name)
@@ -38,4 +40,7 @@ def run(argument: str, ctx: ActionContext) -> ActionResult:
         return ActionResult.failure(f"Could not rename {src.name}: {exc}")
 
     log.info("Renamed %s -> %s", src, dst)
-    return ActionResult.success(f"Renamed {src.name} to {dst.name}.")
+    return ActionResult.success(
+        f"Renamed {src.name} to {dst.name}.",
+        plan={"undo_kind": "rename_file", "src": str(src), "dst": str(dst)},
+    )

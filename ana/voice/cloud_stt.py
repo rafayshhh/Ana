@@ -1,7 +1,7 @@
 """Groq Whisper transcription, with guards so a quiet or empty clip is not sent.
 
 The API key is read from .env and is never written to the log. The local
-recognizer (Vosk, in fex.voice.speech) is the offline fallback when this
+recognizer (Vosk, in ana.voice.speech) is the offline fallback when this
 call cannot be made.
 """
 
@@ -47,8 +47,33 @@ _VERBS = {
     "find",
 }
 _ARABIC_SCRIPT = re.compile(
-    r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]"
+    r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF\u0900-\u097F]"
 )
+
+_HALLUCINATION_PHRASES = frozenset({
+    "thank you for watching",
+    "thanks for watching",
+    "thank you so much for watching",
+    "please subscribe",
+    "like and subscribe",
+    "subscribe to my channel",
+    "subtitles by",
+    "amara org",
+    "mbc",
+    "you",
+    "bye",
+    "thank you",
+})
+
+
+def is_whisper_hallucination(text: str) -> bool:
+    """Return True if Whisper output matches a known silence/noise hallucination."""
+    cleaned = normalise(text)
+    if not cleaned:
+        return True
+    if cleaned in _HALLUCINATION_PHRASES:
+        return True
+    return any(cleaned.startswith(prefix) for prefix in ("thank you for watching", "thanks for watching", "subtitles by"))
 
 
 @dataclass(frozen=True)
@@ -71,15 +96,29 @@ def is_hint_echo(text: str, phrases: tuple[str, ...]) -> bool:
 
     "karo" and "open karo" are echoes. "Valorant kholo" is a command: it has
     a verb and a separate target, so it is kept even though both words are
-    in the hint list.
+    in the hint list. Multi-phrase echoes of the prompt list (e.g.
+    "Ana, Organize my Downloads, Valorant kholo, Spotify chalao") are also
+    caught and discarded.
     """
     words = normalise(text).split()
     if not words:
         return True
+    norm_phrases = [normalise(phrase) for phrase in phrases if normalise(phrase)]
     vocabulary: set[str] = set()
-    for phrase in phrases:
-        vocabulary.update(normalise(phrase).split())
-    if len(words) > 3 or any(word not in vocabulary for word in words):
+    for norm_p in norm_phrases:
+        vocabulary.update(norm_p.split())
+
+    # Catch multi-phrase prompt echoes (e.g., 2+ hint phrases or repeated hint chunks).
+    lowered_norm = " ".join(words)
+    phrase_hits = sum(1 for p in norm_phrases if p in lowered_norm)
+    if phrase_hits >= 2:
+        return True
+
+    if len(words) > 3:
+        vocab_hits = sum(1 for w in words if w in vocabulary)
+        return vocab_hits >= max(4, int(len(words) * 0.75)) and len(set(words)) < len(words)
+
+    if any(word not in vocabulary for word in words):
         return False
     targets = [word for word in words if word not in _VERBS and word not in _FILLER]
     return not targets
@@ -92,6 +131,7 @@ class GroqTranscriber:
         self._config = config
         self._usage_path = config.root / "logs" / "groq_stt_usage.json"
         self._lock = threading.Lock()
+        self._session = requests.Session()
         load_dotenv(config.root / ".env")
 
     def transcribe(self, audio: np.ndarray, sample_rate: int) -> CloudResult:
@@ -112,6 +152,7 @@ class GroqTranscriber:
             status, text = self._post(path, key)
             if status == 200 and text and _has_arabic_script(text):
                 log.info("Transcript contains Arabic script, retrying with language en")
+                self._count_request()  # count the retry POST separately
                 status, retry = self._post(path, key, language="en")
                 if status == 200 and retry:
                     text = retry
@@ -135,6 +176,10 @@ class GroqTranscriber:
             log.info("Groq returned a hint echo, ignoring it")
             return CloudResult("", "hint-echo")
 
+        if is_whisper_hallucination(text):
+            log.info("Groq returned a likely noise hallucination (%r), ignoring it", text)
+            return CloudResult("", "hallucination")
+
         if _has_arabic_script(text) and self._config.llm.enabled:
             roman = _romanize(text, self._config.llm.model, root=self._config.root)
             if roman:
@@ -155,7 +200,7 @@ class GroqTranscriber:
         if language:
             fields["language"] = language
         with path.open("rb") as handle:
-            response = requests.post(
+            response = self._session.post(
                 URL,
                 headers={"Authorization": f"Bearer {key}"},
                 files={"file": ("speech.wav", handle, "audio/wav")},
@@ -210,22 +255,52 @@ def _has_arabic_script(text: str) -> bool:
     return bool(_ARABIC_SCRIPT.search(text or ""))
 
 
+_romanize_pool: GeminiKeyPool | None = None
+_romanize_clients: dict[str, object] = {}
+_romanize_lock = threading.Lock()
+
+
+def _get_romanize_pool(root: Path | None) -> GeminiKeyPool:
+    """Return a process-wide GeminiKeyPool for romanization (created once)."""
+    global _romanize_pool
+    with _romanize_lock:
+        if _romanize_pool is None:
+            _romanize_pool = GeminiKeyPool(root)
+        else:
+            _romanize_pool.refresh()
+        return _romanize_pool
+
+
+def _get_romanize_client(api_key: str):
+    """Return a cached genai.Client for the given key (one client per key)."""
+    with _romanize_lock:
+        cached = _romanize_clients.get(api_key)
+        if cached is not None:
+            return cached
+    from google import genai
+
+    client = genai.Client(api_key=api_key)
+    with _romanize_lock:
+        _romanize_clients[api_key] = client
+    return client
+
+
 def _romanize(text: str, model: str, root: Path | None = None) -> str | None:
     """Ask Gemini for Hinglish spelling. Returns None when that is not possible."""
-    pool = GeminiKeyPool(root)
-    candidates = pool.candidates(model)
-    if not candidates:
-        log.info("Transcript still has Arabic script and no Gemini API key is set")
-        return None
     try:
-        from google import genai
         from google.genai import types
     except ImportError:
         return None
 
+    pool = _get_romanize_pool(root)
+    candidates = pool.candidates(model)
+    if not candidates:
+        log.info("Transcript still has Arabic script and no Gemini API key is set")
+        return None
+
     for key_num, gemini_key in candidates:
         try:
-            client = genai.Client(api_key=gemini_key)
+            client = _get_romanize_client(gemini_key)
             response = client.models.generate_content(
                 model=model,
                 contents=(

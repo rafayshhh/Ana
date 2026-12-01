@@ -44,6 +44,9 @@ def send_to_recycle_bin(path: Path) -> bool:
     if not path.exists():
         return False
     if sys.platform != "win32":
+        log.warning(
+            "Non-Windows platform: permanently deleting %s (no Recycle Bin available)", path
+        )
         path.unlink(missing_ok=True)
         return True
 

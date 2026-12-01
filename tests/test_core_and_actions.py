@@ -116,7 +116,8 @@ class BrainAndMemoryTests(unittest.TestCase):
             ):
                 first = brain.respond("I feel really lonely tonight")
                 self.assertEqual(first.action, "chat")
-                self.assertEqual(first.emotion, "lonely_fix")
+                self.assertEqual(first.emotion, "quiet_comfort")
+                self.assertNotIn("you look lonely", first.reply.lower())
                 self.assertTrue(first.keep_listening)
                 self.assertEqual(first.source, "offline-chat")
 
@@ -283,10 +284,71 @@ class BrainAndMemoryTests(unittest.TestCase):
                 self.assertEqual(resp2.reply, "Switched to Pro cleanly.")
                 self.assertIn(("key-one-1111", "gemini-2.5-pro"), seen_models)
 
+    def test_open_dashboard_fast_path_history_db_and_self_training(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(root=Path(tmp), llm=LlmSettings(enabled=True))
+            brain = AnaBrain(cfg)
+            resp = brain.respond("open dashboard ana")
+            self.assertEqual(resp.action, "open_dashboard")
+            self.assertEqual(resp.reply, "What are you looking for")
+            self.assertTrue(resp.keep_listening)
+            self.assertEqual(resp.source, "fast-path")
+
+            # HistoryDB records conversations and tasks and supports search
+            brain.history_db.log_task("open_app", "Spotify", ok=True, summary="Opened Spotify", duration_ms=42)
+            convs = brain.history_db.search_conversations("dashboard")
+            tasks = brain.history_db.search_tasks("Spotify")
+            self.assertEqual(len(convs), 1)
+            self.assertEqual(len(tasks), 1)
+            self.assertTrue(tasks[0].ok)
+
+            # Self-training distills from past turns
+            added = brain.trainer.train_from_history(
+                [
+                    {"role": "user", "text": "yaar chrome open karo"},
+                    {"role": "user", "text": "spotify chalao please"},
+                ],
+                facts=["likes Blade Runner 2049"],
+            )
+            self.assertGreaterEqual(added, 2)
+            self.assertNotIn(
+                "you look lonely. i can fix that",
+                SYSTEM_INSTRUCTION.lower().replace('("you look lonely. i can fix that.")', ""),
+            )
+
+    def test_profile_onboarding_low_tone_gain_and_br2049_corpus(self) -> None:
+        import numpy as np
+
+        from ana.core.br2049_corpus import relevant_br2049_context
+        from ana.core.config import AudioSettings
+        from ana.voice.gain import StreamingGain
+
+        snippets = relevant_br2049_context("Tell me about the rooftop rain scene with Joi")
+        self.assertTrue(any("emanator" in s.lower() for s in snippets))
+
+        # Low-tone voice (rms ~ 0.0008 over noise ~ 0.0002) should be amplified above threshold
+        sg = StreamingGain(AudioSettings(max_gain=25.0, target_peak=0.42, gate_ratio=1.5))
+        noise = (np.ones(512, dtype=np.int16) * 6)  # ~0.00018
+        sg.apply(noise)
+        low_voice = (np.sin(np.linspace(0, 20, 512)) * 35).astype(np.int16)  # ~0.00075 rms
+        _boosted, stats = sg.apply(low_voice)
+        self.assertGreater(stats.gain, 10.0)
+        self.assertGreater(stats.rms_after, 0.005)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem = MemoryStore(Path(tmp) / "mem.json")
+            self.assertFalse(mem.is_onboarded())
+            mem.set_profile(name="Rafay", age="22", country="Pakistan", parents="Tariq & Nadia", onboarded=True)
+            reloaded = MemoryStore(Path(tmp) / "mem.json")
+            self.assertTrue(reloaded.is_onboarded())
+            ctx = reloaded.format_context()
+            self.assertIn("Rafay", ctx)
+            self.assertIn("Pakistan", ctx)
+
     def test_joi_persona_persistent_history_micro_details_and_trainer(self) -> None:
-        self.assertIn("Sapper Morton", SYSTEM_INSTRUCTION)
-        self.assertIn("Break the antenna", SYSTEM_INSTRUCTION)
-        self.assertIn("NEVER BE A SYCOPHANT", SYSTEM_INSTRUCTION)
+        self.assertIn("digital forensics", SYSTEM_INSTRUCTION.lower())
+        self.assertIn("minecraft", SYSTEM_INSTRUCTION.lower())
+        self.assertIn("18 years old", SYSTEM_INSTRUCTION.lower())
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -477,6 +539,352 @@ class VoiceAndAudioTests(unittest.TestCase):
                 res = open_app.run("youtube", ctx)
             self.assertTrue(res.ok)
             wb_open.assert_called_once_with("https://www.youtube.com")
+
+    def test_polite_spotify_command_and_non_repetitive_offline_chat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = Config(
+                root=root,
+                llm=LlmSettings(enabled=False),
+                conversation=ConversationSettings(enabled=True, memory_file=str(root / "mem.json")),
+            )
+            brain = AnaBrain(cfg)
+
+            r1 = brain.respond("Can you open Spotify for me?")
+            self.assertEqual(r1.action, "open_app")
+            self.assertEqual(r1.argument, "spotify")
+
+            r2 = brain.respond("Can you just open Spotify for me?")
+            self.assertEqual(r2.action, "open_app")
+            self.assertEqual(r2.argument, "spotify")
+
+            c1 = brain.respond("How can you hear me?")
+            c2 = brain.respond("Why did you say that?")
+            c3 = brain.respond("I had a really long day today")
+            c4 = brain.respond("I don't know what to do anymore")
+            self.assertEqual(c1.action, "chat")
+            self.assertNotEqual(c1.reply, c2.reply)
+            self.assertNotEqual(c3.reply, c4.reply)
+
+            brain.memory.mark_interrupted()
+            self.assertIn("interrupted you mid-sentence", brain.memory.format_context())
+            self.assertTrue(brain.memory.consume_interrupted())
+            self.assertFalse(brain.memory.consume_interrupted())
+
+    def test_tts_cleaning_prosody_hallucination_and_gain_recovery(self) -> None:
+        import numpy as np
+
+        from ana.audio.voice_out import EDGE_PROSODY, EMOTION_CUES, clean_for_speech
+        from ana.core.config import AudioSettings
+        from ana.voice.cloud_stt import is_whisper_hallucination
+        from ana.voice.gain import StreamingGain
+
+        # All emotion cues have Edge prosody mappings
+        for emotion in EMOTION_CUES:
+            self.assertIn(emotion, EDGE_PROSODY)
+
+        # Markdown links, URLs, and headings are stripped for speech
+        self.assertEqual(
+            clean_for_speech("### Hey! Check [this link](https://example.com) and https://foo.bar/baz *now*"),
+            "Hey! Check this link and now",
+        )
+
+        # Whisper silence hallucinations are rejected while real commands pass
+        self.assertTrue(is_whisper_hallucination("Thank you for watching!"))
+        self.assertTrue(is_whisper_hallucination("  thanks for watching  "))
+        self.assertFalse(is_whisper_hallucination("open chrome"))
+        self.assertFalse(is_whisper_hallucination("thank you for helping me"))
+
+        # StreamingGain recovers downward after a loud initial frame
+        sg = StreamingGain(AudioSettings(max_gain=25.0, target_peak=0.42, gate_ratio=1.5))
+        loud_click = (np.ones(512, dtype=np.int16) * 2000)
+        sg.apply(loud_click)
+        quiet_noise = (np.ones(512, dtype=np.int16) * 6)
+        for _ in range(12):
+            sg.apply(quiet_noise)
+        self.assertLess(sg.noise_floor or 1.0, 0.002)
+
+    def test_multi_phrase_hint_echo_and_hotkey_stop_duplicate_handles(self) -> None:
+        from ana.core.config import DEFAULT_STT_PHRASES, Config
+        from ana.voice.cloud_stt import is_hint_echo
+        from ana.voice.hotkey import HotkeyListener
+
+        # Multi-phrase prompt echo hallucination is rejected, while real command passes
+        echo = "Ana, Organize my Downloads, Valorant kholo, Spotify chalao, Crabi, Spotify chalao, Crabi,"
+        self.assertTrue(is_hint_echo(echo, DEFAULT_STT_PHRASES))
+        self.assertFalse(is_hint_echo("Valorant kholo", DEFAULT_STT_PHRASES))
+
+        # HotkeyListener.stop() tolerates duplicate callback KeyError from keyboard.remove_hotkey
+        listener = HotkeyListener(Config())
+        listener._handles = ["h1", "h2"]
+        calls: list[str] = []
+
+        class _FakeKeyboard:
+            def remove_hotkey(self, handle: str) -> None:
+                calls.append(handle)
+                if handle == "h2":
+                    raise KeyError(handle)
+
+            def unhook_all(self) -> None:
+                calls.append("unhook_all")
+
+        with unittest.mock.patch.dict(sys.modules, {"keyboard": _FakeKeyboard()}):
+            listener.stop()
+        self.assertEqual(listener._handles, [])
+        self.assertEqual(calls, ["h1", "h2", "unhook_all"])
+
+    def test_joi_offline_real_and_breakup_triggers(self) -> None:
+        from ana.core.brain import AnaBrain
+        from ana.core.config import Config, LlmSettings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(root=Path(tmp), llm=LlmSettings(enabled=False))
+            brain = AnaBrain(cfg)
+            r_real = brain.respond("are you real?")
+            self.assertEqual(r_real.action, "chat")
+            self.assertEqual(r_real.emotion, "reflective")
+            self.assertIn("real", r_real.reply.lower())
+
+            r_breakup = brain.respond("going through a tough breakup")
+            self.assertEqual(r_breakup.action, "chat")
+            self.assertEqual(r_breakup.emotion, "empathetic")
+
+    def test_ensure_client_does_not_deadlock_and_nvidia_fallback(self) -> None:
+        from ana.core.brain import AnaBrain
+        from ana.core.config import Config, LlmSettings
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config(root=Path(tmp), llm=LlmSettings(enabled=True))
+            brain = AnaBrain(cfg)
+            fake_client = mock.Mock()
+            with (
+                mock.patch.dict(os.environ, {"GEMINI_API_KEY": "fake-key-1234", "NVIDIA_API_KEY": "nv-fake"}, clear=False),
+                mock.patch("google.genai.Client", return_value=fake_client),
+            ):
+                # _ensure_client() acquires self._lock and calls _client_for_key() — must not deadlock
+                client = brain._ensure_client()
+                self.assertIs(client, fake_client)
+
+                # If Gemini fails and NVIDIA_API_KEY is set, NVIDIA fallback handles it
+                fake_nv_resp = mock.Mock(status_code=200)
+                fake_nv_resp.json.return_value = {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": '{"action": "chat", "target": "", "reply": "I hear you.", "emotion": "warm"}'
+                            }
+                        }
+                    ]
+                }
+                with (
+                    mock.patch.object(brain, "_request", side_effect=RuntimeError("429")),
+                    mock.patch("requests.post", return_value=fake_nv_resp),
+                ):
+                    resp = brain.respond("hello ana")
+                self.assertEqual(resp.source, "nvidia")
+                self.assertEqual(resp.reply, "I hear you.")
+
+    def test_open_folder_screenshot_vscode_terminal_and_system_status(self) -> None:
+        from ana.actions import ActionContext, run_action
+        from ana.actions.take_screenshot import ScreenshotPlan
+        from ana.core.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj = root / "MyProj"
+            proj.mkdir()
+            cfg = Config(root=root, search_dirs=(str(root),))
+            ctx = ActionContext(config=cfg)
+
+            with mock.patch("os.startfile", create=True) as startfile_mock:
+                res = run_action("open_folder", "MyProj", ctx)
+            self.assertTrue(res.ok)
+            startfile_mock.assert_called_once_with(str(proj))
+
+            shot = run_action("take_screenshot", "bug_1", ctx)
+            self.assertTrue(shot.ok)
+            self.assertIsInstance(shot.plan, ScreenshotPlan)
+            self.assertEqual(shot.plan.destination.name, "bug_1.png")
+
+            with (
+                mock.patch("ana.actions.dev_tools._find_vscode_executable", return_value="code.cmd"),
+                mock.patch("ana.actions.dev_tools.subprocess.Popen") as popen_mock,
+            ):
+                vs = run_action("open_vscode", "MyProj", ctx)
+            self.assertTrue(vs.ok)
+            popen_mock.assert_called_once_with(["code.cmd", str(proj)])
+
+            with (
+                mock.patch("ana.actions.dev_tools.shutil.which", return_value="wt.exe"),
+                mock.patch("ana.actions.dev_tools.subprocess.Popen") as term_mock,
+            ):
+                term = run_action("open_terminal", "MyProj", ctx)
+            self.assertTrue(term.ok)
+            term_mock.assert_called_once_with(["wt.exe", "-d", str(proj)], cwd=str(proj))
+
+            status = run_action("system_status", "", ctx)
+            self.assertTrue(status.ok)
+            self.assertIn("Disk", status.message)
+            self.assertIn("IP", status.message)
+
+    def test_fts5_timeline_undo_think_and_skip_memory(self) -> None:
+        from ana.actions import ActionContext, run_action
+        from ana.core.brain import AnaBrain, extract_think
+        from ana.core.config import Config, LlmSettings
+        from ana.core.history_db import HistoryDB, humanize_ago
+        from ana.core.timeline import ActionTimeline
+
+        cleaned, thought = extract_think("<think>checking mood</think>Hey, I'm right here.")
+        self.assertEqual(cleaned, "Hey, I'm right here.")
+        self.assertEqual(thought, "checking mood")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = HistoryDB(root / "logs" / "ana_history.db")
+            db.log_turn("user", "We talked about Blade Runner 2049", emotion="warm")
+            db.save_summary("Discussed Joi and rooftop rain scene.", turn_count=4)
+            hits = db.fts_search("Blade Runner")
+            self.assertEqual(len(hits), 1)
+            self.assertEqual(len(db.recent_summaries()), 1)
+            self.assertEqual(humanize_ago(datetime.now().strftime("%Y-%m-%d %H:%M:%S")), "just now")
+
+            # ActionTimeline undo for rename_file
+            src = root / "a.txt"
+            src.write_text("hi", encoding="utf-8")
+            ctx = ActionContext(Config(root=root, search_dirs=(str(root),)))
+            ren = run_action("rename_file", "a.txt to b.txt", ctx)
+            self.assertTrue(ren.ok)
+            tl = ActionTimeline(root / "logs" / "timeline.json")
+            tl.record("rename_file", "a.txt to b.txt", undo_kind="rename_file", undo_data=ren.plan)
+            undone = tl.undo_last()
+            self.assertTrue(undone.ok)
+            self.assertTrue(src.is_file())
+
+            # skip_memory prevents polluting MemoryStore
+            brain = AnaBrain(Config(root=root, llm=LlmSettings(enabled=False)))
+            brain.respond("I feel lonely tonight", skip_memory=True)
+            self.assertEqual(brain.memory.recent_turns(), [])
+
+    def test_lookout_focus_guard_smart_turn_mcp_and_media(self) -> None:
+        from ana.actions import ActionContext, run_action
+        from ana.actions.draw_screen import DrawPlan
+        from ana.actions.media_control import normalize_media_command
+        from ana.core.config import Config
+        from ana.core.lookout import LookoutWatcher, frame_diff_ratio
+        from ana.core.mcp_client import McpManager, TaintGuard
+        from ana.core.proactive import FocusGuard
+        from ana.voice.smart_turn import SentenceSegmenter, SmartTurnDetector
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = ActionContext(Config(root=root))
+            draw_res = run_action("draw_screen", "circle", ctx)
+            self.assertTrue(draw_res.ok)
+            self.assertIsInstance(draw_res.plan, DrawPlan)
+            self.assertEqual(draw_res.plan.shapes[0]["type"], "circle")
+
+            # MCP config + TaintGuard
+            cfg_path = root / "mcp_servers.json"
+            cfg_path.write_text('{"mcpServers":{"demo":{"command":"python","args":["-V"]}}}', encoding="utf-8")
+            mgr = McpManager(cfg_path)
+            self.assertIn("demo", mgr.specs)
+            tg = TaintGuard()
+            self.assertFalse(tg.requires_confirmation("delete_file"))
+            tg.mark_tainted()
+            self.assertTrue(tg.requires_confirmation("delete_file"))
+            self.assertFalse(tg.requires_confirmation("find_files"))
+
+        # LookoutWatcher pixel diff
+        watcher = LookoutWatcher(change_threshold=0.05)
+        watcher.start("download finished")
+        f1 = np.zeros((64, 64), dtype=np.uint8)
+        f2 = np.zeros((64, 64), dtype=np.uint8)
+        f3 = np.full((64, 64), 200, dtype=np.uint8)
+        self.assertTrue(watcher.should_inspect(f1))
+        self.assertFalse(watcher.should_inspect(f2))
+        self.assertGreater(frame_diff_ratio(f1, f3), 0.5)
+        self.assertTrue(watcher.should_inspect(f3))
+
+        # FocusGuard
+        fg = FocusGuard(trigger_seconds=30.0, snooze_seconds=60.0, max_snoozes=1)
+        self.assertIsNone(fg.poll("YouTube Shorts - Chrome", now=0.0))
+        nudge = fg.poll("YouTube Shorts - Chrome", now=35.0)
+        self.assertIsNotNone(nudge)
+        self.assertTrue(fg.snooze(now=36.0))
+        self.assertIsNone(fg.poll("YouTube Shorts - Chrome", now=60.0))
+
+        # SmartTurn + SentenceSegmenter + Media
+        st = SmartTurnDetector()
+        self.assertEqual(st.policy.commit_delay_ms(0.2, "wait what?"), 250)
+        self.assertEqual(st.policy.commit_delay_ms(0.2, "well uh"), 900)
+        seg = SentenceSegmenter(faster_first_response=True)
+        out = seg.feed("Hey there, I am right here with you. How are you?")
+        out.extend(seg.flush())
+        self.assertGreaterEqual(len(out), 2)
+        self.assertEqual(normalize_media_command("skip song"), "next")
+        self.assertEqual(normalize_media_command("whats playing"), "status")
+
+    def test_specs_metadata_forensics_file_ops_dictation_and_providers(self) -> None:
+        from PIL import Image
+
+        from ana.actions import ActionContext, run_action
+        from ana.actions.file_ops import CopyPlan, PastePlan
+        from ana.core.config import Config
+        from ana.core.providers import call_provider
+        from ana.voice.dictation import DictationController
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = ActionContext(Config(root=root, search_dirs=(str(root),)))
+
+            # System specs
+            specs = run_action("system_specs", "", ctx)
+            self.assertTrue(specs.ok)
+            self.assertIn("CPU:", specs.message)
+
+            # Create folder
+            mk = run_action("create_folder", str(root / "forensics_case"), ctx)
+            self.assertTrue(mk.ok)
+            self.assertTrue((root / "forensics_case").is_dir())
+
+            # Image metadata read + strip + convert
+            img_path = root / "sample.png"
+            Image.new("RGB", (32, 32), color=(10, 200, 255)).save(img_path, "PNG")
+            meta = run_action("read_metadata", str(img_path), ctx)
+            self.assertTrue(meta.ok)
+            self.assertIn("PNG", meta.message)
+
+            stripped = run_action("delete_metadata", str(img_path), ctx)
+            self.assertTrue(stripped.ok)
+            self.assertTrue((root / "sample_clean.png").is_file())
+
+            conv = run_action("convert_file", f"{img_path} to jpg", ctx)
+            self.assertTrue(conv.ok)
+            self.assertTrue((root / "sample.jpg").is_file())
+
+            # Forensics hash + magic signature
+            forensic = run_action("forensic_inspect", str(img_path), ctx)
+            self.assertTrue(forensic.ok)
+            self.assertIn("SHA256:", forensic.message)
+            self.assertIn("PNG image", forensic.message)
+
+            # Copy / Paste plans
+            cp = run_action("copy_text", "hello ana", ctx)
+            self.assertTrue(cp.ok)
+            self.assertIsInstance(cp.plan, CopyPlan)
+            ps = run_action("paste_text", "", ctx)
+            self.assertTrue(ps.ok)
+            self.assertIsInstance(ps.plan, PastePlan)
+
+            # Multi-provider fallback returns empty cleanly when unconfigured
+            self.assertEqual(call_provider("openai", "gpt-4o-mini", "sys", "hi"), "")
+
+            # Dictation controller
+            dc = DictationController()
+            dc.start()
+            self.assertTrue(dc.active)
+            self.assertFalse(dc.handle_transcript("stop writing", None))
+            self.assertFalse(dc.active)
 
 
 if __name__ == "__main__":

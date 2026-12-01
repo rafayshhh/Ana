@@ -13,7 +13,6 @@ from ana.core.config import PROJECT_ROOT
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 VALUE_NAME = "Ana"
-LEGACY_VALUE_NAME = "FEX"
 
 
 def launch_command() -> str:
@@ -39,7 +38,7 @@ def is_enabled() -> bool:
 
 
 def enable() -> None:
-    """Write the Ana Run value and clean up any legacy FEX entry."""
+    """Write the Ana Run value."""
     if not getattr(sys, "frozen", False):
         pythonw = PROJECT_ROOT / ".venv" / "Scripts" / "pythonw.exe"
         if not pythonw.is_file():
@@ -47,20 +46,15 @@ def enable() -> None:
     command = launch_command()
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         winreg.SetValueEx(key, VALUE_NAME, 0, winreg.REG_SZ, command)
-        try:
-            winreg.DeleteValue(key, LEGACY_VALUE_NAME)
-        except FileNotFoundError:
-            pass
 
 
 def disable() -> None:
-    """Remove the Ana Run value (and any legacy FEX entry)."""
+    """Remove the Ana Run value."""
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-            for name in (VALUE_NAME, LEGACY_VALUE_NAME):
-                try:
-                    winreg.DeleteValue(key, name)
-                except FileNotFoundError:
-                    continue
+            try:
+                winreg.DeleteValue(key, VALUE_NAME)
+            except FileNotFoundError:
+                return
     except FileNotFoundError:
         return
